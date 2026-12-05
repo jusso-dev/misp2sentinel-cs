@@ -1,0 +1,22 @@
+{
+  "IsEncrypted": false,
+  "Values": {
+    "AzureWebJobsStorage": "UseDevelopmentStorage=true",
+    "FUNCTIONS_WORKER_RUNTIME": "dotnet-isolated",
+    "timerTriggerSchedule": "0 0 */2 * * *",
+    "mispurl": "https://misp.example.com",
+    "mispkey": "<misp_api_key_or_keyvault_reference>",
+    "local_mode": "false",
+    "misp_event_filters": "{\"published\": 1, \"enforceWarninglist\": true, \"includeEventTags\": true, \"publish_timestamp\": \"1d\"}",
+    "tenants": "[{\"tenantId\": \"<tenant_id>\", \"id\": \"<client_id>\", \"secret\": \"<client_secret>\", \"workspaceId\": \"<workspace_id>\"}]",
+    "sourcesystem": "MISP",
+    "dry_run": "false",
+    "enable_verify_toids_change": "false",
+    "timeframe_toids_change": "1d",
+    "enable_delete_outdated_indicators": "false",
+    "subscription_id": "",
+    "resource_group_name": "",
+    "workspace_name": "",
+    "ms_delete_api_version": "2025-09-01"
+  }
+}

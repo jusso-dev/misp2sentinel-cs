@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Misp2Sentinel.AzureFunction/Misp2Sentinel.AzureFunction.csproj" />
+    <Project Path="src/Misp2Sentinel.Cli/Misp2Sentinel.Cli.csproj" />
+    <Project Path="src/Misp2Sentinel.Core/Misp2Sentinel.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Misp2Sentinel.Tests/Misp2Sentinel.Tests.csproj" />
+  </Folder>
+</Solution>

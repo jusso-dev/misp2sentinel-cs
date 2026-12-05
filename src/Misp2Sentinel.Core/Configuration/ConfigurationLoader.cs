@@ -1,0 +1,375 @@
+using System.Globalization;
+using System.Text.Json;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
+
+namespace Misp2Sentinel.Core.Configuration;
+
+public static class ConfigurationLoader
+{
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true,
+    };
+
+    public static async Task<Misp2SentinelOptions> LoadAsync(
+        string? configFilePath = null,
+        IDictionary<string, string?>? environmentOverrides = null,
+        IKeyVaultSecretResolver? keyVaultResolver = null,
+        ILogger? logger = null,
+        CancellationToken cancellationToken = default)
+    {
+        var builder = new ConfigurationBuilder();
+
+        if (!string.IsNullOrWhiteSpace(configFilePath))
+        {
+            var fullPath = Path.GetFullPath(configFilePath);
+            if (!File.Exists(fullPath))
+            {
+                throw new FileNotFoundException($"Configuration file not found: {fullPath}", fullPath);
+            }
+
+            builder.AddJsonFile(fullPath, optional: false, reloadOnChange: false);
+        }
+        else if (File.Exists(Path.GetFullPath("appsettings.json")))
+        {
+            builder.AddJsonFile(Path.GetFullPath("appsettings.json"), optional: true, reloadOnChange: false);
+        }
+
+        if (environmentOverrides is null)
+        {
+            builder.AddEnvironmentVariables();
+        }
+        else
+        {
+            builder.AddInMemoryCollection(environmentOverrides);
+        }
+
+        var configRoot = builder.Build();
+        var options = new Misp2SentinelOptions();
+        configRoot.Bind(options);
+
+        // Preserve explicit EventFilters JSON if defined in JSON config file
+        if (!string.IsNullOrWhiteSpace(configFilePath) || File.Exists(Path.GetFullPath("appsettings.json")))
+        {
+            var pathToRead = !string.IsNullOrWhiteSpace(configFilePath)
+                ? Path.GetFullPath(configFilePath)
+                : Path.GetFullPath("appsettings.json");
+            TryBindRawEventFiltersFromFile(pathToRead, options);
+        }
+
+        // Apply upstream-compatible flat environment variables (used by AzureFunction & Docker/CLI)
+        Func<string, string?> getEnv = key =>
+        {
+            if (environmentOverrides is not null)
+            {
+                foreach (var kv in environmentOverrides)
+                {
+                    if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return kv.Value;
+                    }
+                }
+                return null;
+            }
+            return Environment.GetEnvironmentVariable(key);
+        };
+
+        ApplyFlatEnvironmentVariables(options, getEnv, logger);
+
+        // Resolve Azure Key Vault secrets if KeyVault:VaultName or key_vault_name is configured
+        if (!string.IsNullOrWhiteSpace(options.KeyVault.VaultName))
+        {
+            var resolver = keyVaultResolver ?? new KeyVaultSecretResolver();
+            logger?.LogInformation("Resolving secrets from Azure Key Vault '{VaultName}'", options.KeyVault.VaultName);
+
+            var mispKey = await resolver.GetSecretAsync(
+                options.KeyVault.VaultName,
+                options.KeyVault.MispKeySecretName,
+                cancellationToken).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(mispKey))
+            {
+                options.Misp.ApiKey = mispKey;
+            }
+
+            var clientSecret = await resolver.GetSecretAsync(
+                options.KeyVault.VaultName,
+                options.KeyVault.ClientSecretName,
+                cancellationToken).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(clientSecret))
+            {
+                options.Microsoft.ClientSecret = clientSecret;
+            }
+        }
+
+        return options;
+    }
+
+    private static void TryBindRawEventFiltersFromFile(string filePath, Misp2SentinelOptions options)
+    {
+        using var stream = File.OpenRead(filePath);
+        using var doc = JsonDocument.Parse(stream, new JsonDocumentOptions
+        {
+            CommentHandling = JsonCommentHandling.Skip,
+            AllowTrailingCommas = true,
+        });
+
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
+
+        foreach (var prop in doc.RootElement.EnumerateObject())
+        {
+            if (!string.Equals(prop.Name, "Misp", StringComparison.OrdinalIgnoreCase) ||
+                prop.Value.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            foreach (var mispProp in prop.Value.EnumerateObject())
+            {
+                if (string.Equals(mispProp.Name, "EventFilters", StringComparison.OrdinalIgnoreCase) &&
+                    mispProp.Value.ValueKind == JsonValueKind.Object)
+                {
+                    var filters = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+                    foreach (var filterProp in mispProp.Value.EnumerateObject())
+                    {
+                        filters[filterProp.Name] = filterProp.Value.Clone();
+                    }
+                    options.Misp.EventFilters = filters;
+                    return;
+                }
+            }
+        }
+    }
+
+    private static void ApplyFlatEnvironmentVariables(
+        Misp2SentinelOptions options,
+        Func<string, string?> getEnv,
+        ILogger? logger)
+    {
+        static string? FirstNonEmpty(Func<string, string?> getter, params string[] keys)
+        {
+            foreach (var key in keys)
+            {
+                var val = getter(key);
+                if (!string.IsNullOrWhiteSpace(val))
+                {
+                    return val;
+                }
+            }
+            return null;
+        }
+
+        var vaultName = FirstNonEmpty(getEnv, "key_vault_name");
+        if (vaultName is not null) options.KeyVault.VaultName = vaultName;
+
+        var mispUrl = FirstNonEmpty(getEnv, "mispurl", "misp_domain");
+        if (mispUrl is not null) options.Misp.Domain = mispUrl;
+
+        var mispKey = FirstNonEmpty(getEnv, "mispkey", "misp_key");
+        if (mispKey is not null)
+        {
+            CheckUnresolvedKeyVaultRef("mispkey", mispKey);
+            options.Misp.ApiKey = mispKey;
+        }
+
+        var localMode = FirstNonEmpty(getEnv, "local_mode");
+        if (localMode is not null && TryParseBool(localMode, out var isLocalMode))
+        {
+            options.Misp.VerifyCert = !isLocalMode;
+        }
+
+        var verifyCert = FirstNonEmpty(getEnv, "misp_verifycert");
+        if (verifyCert is not null && TryParseBool(verifyCert, out var verifyCertVal))
+        {
+            options.Misp.VerifyCert = verifyCertVal;
+        }
+
+        var tenantId = FirstNonEmpty(getEnv, "tenant_id");
+        if (tenantId is not null) options.Microsoft.Tenant = tenantId;
+
+        var clientId = FirstNonEmpty(getEnv, "client_id");
+        if (clientId is not null) options.Microsoft.ClientId = clientId;
+
+        var clientSecret = FirstNonEmpty(getEnv, "client_secret");
+        if (clientSecret is not null)
+        {
+            CheckUnresolvedKeyVaultRef("client_secret", clientSecret);
+            options.Microsoft.ClientSecret = clientSecret;
+        }
+
+        var workspaceId = FirstNonEmpty(getEnv, "workspace_id");
+        if (workspaceId is not null) options.Microsoft.WorkspaceId = workspaceId;
+
+        var subscriptionId = FirstNonEmpty(getEnv, "subscription_id");
+        if (subscriptionId is not null) options.Microsoft.SubscriptionId = subscriptionId;
+
+        var resourceGroupName = FirstNonEmpty(getEnv, "resource_group_name");
+        if (resourceGroupName is not null) options.Microsoft.ResourceGroupName = resourceGroupName;
+
+        var workspaceName = FirstNonEmpty(getEnv, "workspace_name");
+        if (workspaceName is not null) options.Microsoft.WorkspaceName = workspaceName;
+
+        var apiVersion = FirstNonEmpty(getEnv, "ms_api_version");
+        if (apiVersion is not null) options.Microsoft.ApiVersion = apiVersion;
+
+        var deleteApiVersion = FirstNonEmpty(getEnv, "ms_delete_api_version");
+        if (deleteApiVersion is not null) options.Microsoft.DeleteApiVersion = deleteApiVersion;
+
+        var sourceSystem = FirstNonEmpty(getEnv, "sourcesystem");
+        if (sourceSystem is not null) options.Integration.SourceSystem = sourceSystem;
+
+        var dryRun = FirstNonEmpty(getEnv, "dry_run");
+        if (dryRun is not null && TryParseBool(dryRun, out var dryRunVal))
+        {
+            options.Output.DryRun = dryRunVal;
+        }
+
+        var verboseLog = FirstNonEmpty(getEnv, "verbose_log");
+        if (verboseLog is not null && TryParseBool(verboseLog, out var verboseVal))
+        {
+            options.Output.VerboseLog = verboseVal;
+        }
+
+        var logFile = FirstNonEmpty(getEnv, "log_file");
+        if (logFile is not null) options.Output.LogFile = logFile;
+
+        var enableToIds = FirstNonEmpty(getEnv, "enable_verify_toids_change");
+        if (enableToIds is not null && TryParseBool(enableToIds, out var enableToIdsVal))
+        {
+            options.Integration.EnableVerifyToIdsChange = enableToIdsVal;
+        }
+
+        var enableOutdated = FirstNonEmpty(getEnv, "enable_delete_outdated_indicators");
+        if (enableOutdated is not null && TryParseBool(enableOutdated, out var enableOutdatedVal))
+        {
+            options.Integration.EnableDeleteOutdatedIndicators = enableOutdatedVal;
+        }
+
+        var timeframeToIds = FirstNonEmpty(getEnv, "timeframe_toids_change");
+        if (timeframeToIds is not null) options.Integration.TimeframeToIdsChange = timeframeToIds;
+
+        var checkExists = FirstNonEmpty(getEnv, "ms_check_if_exist_in_sentinel");
+        if (checkExists is not null && TryParseBool(checkExists, out var checkExistsVal))
+        {
+            options.Microsoft.CheckIfExistInSentinel = checkExistsVal;
+        }
+
+        var decayingModel = FirstNonEmpty(getEnv, "misp_decaying_model");
+        if (decayingModel is not null && int.TryParse(decayingModel, NumberStyles.Integer, CultureInfo.InvariantCulture, out var modelId))
+        {
+            options.Misp.DecayingModel = modelId;
+        }
+
+        var decayingAsConf = FirstNonEmpty(getEnv, "misp_decaying_score_as_confidence");
+        if (decayingAsConf is not null && TryParseBool(decayingAsConf, out var decayingAsConfVal))
+        {
+            options.Misp.DecayingScoreAsConfidence = decayingAsConfVal;
+        }
+
+        var decayingThreshold = FirstNonEmpty(getEnv, "misp_decaying_score_threshold");
+        if (decayingThreshold is not null && double.TryParse(decayingThreshold, NumberStyles.Float, CultureInfo.InvariantCulture, out var thresholdVal))
+        {
+            options.Misp.DecayingScoreThreshold = thresholdVal;
+        }
+
+        var daysToExpire = FirstNonEmpty(getEnv, "days_to_expire");
+        if (daysToExpire is not null && int.TryParse(daysToExpire, NumberStyles.Integer, CultureInfo.InvariantCulture, out var daysVal))
+        {
+            options.Integration.DaysToExpire = daysVal;
+        }
+
+        var daysToExpireStart = FirstNonEmpty(getEnv, "days_to_expire_start");
+        if (daysToExpireStart is not null) options.Integration.DaysToExpireStart = daysToExpireStart;
+
+        var filtersRaw = FirstNonEmpty(getEnv, "misp_event_filters");
+        if (filtersRaw is not null)
+        {
+            try
+            {
+                var parsed = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(filtersRaw, JsonOptions);
+                if (parsed is null)
+                {
+                    throw new InvalidOperationException("misp_event_filters must be a JSON object.");
+                }
+                options.Misp.EventFilters = parsed;
+            }
+            catch (JsonException ex)
+            {
+                throw new InvalidOperationException(
+                    "Error parsing 'misp_event_filters'. Make sure the content is a valid JSON object.", ex);
+            }
+        }
+
+        var tenantsRaw = FirstNonEmpty(getEnv, "tenants");
+        if (tenantsRaw is not null)
+        {
+            CheckUnresolvedKeyVaultRef("tenants", tenantsRaw);
+            try
+            {
+                var tenants = JsonSerializer.Deserialize<List<TenantTarget>>(tenantsRaw, JsonOptions);
+                if (tenants is not null)
+                {
+                    options.Tenants = tenants;
+                }
+            }
+            catch (JsonException ex)
+            {
+                logger?.LogError(ex, "Failed to parse 'tenants' JSON environment variable");
+                throw new InvalidOperationException(
+                    "Error parsing 'tenants'. Make sure it is a valid JSON array of tenant objects.", ex);
+            }
+        }
+    }
+
+    private static void CheckUnresolvedKeyVaultRef(string name, string value)
+    {
+        if (value.TrimStart().StartsWith("@Microsoft.KeyVault", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"Key Vault reference for '{name}' was not resolved. Check the Function App managed identity and Key Vault access policy / RBAC role.");
+        }
+    }
+
+    private static bool TryParseBool(string value, out bool result)
+    {
+        var trimmed = value.Trim();
+        if (bool.TryParse(trimmed, out result))
+        {
+            return true;
+        }
+
+        if (trimmed == "1")
+        {
+            result = true;
+            return true;
+        }
+
+        if (trimmed == "0")
+        {
+            result = false;
+            return true;
+        }
+
+        return false;
+    }
+
+    public static string ObfuscateSecret(string? secret)
+    {
+        if (string.IsNullOrEmpty(secret))
+        {
+            return "(empty)";
+        }
+
+        if (secret.Length <= 4)
+        {
+            return new string('*', secret.Length);
+        }
+
+        return $"****{secret[^4..]}";
+    }
+}

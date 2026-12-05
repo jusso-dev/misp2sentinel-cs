@@ -1,0 +1,32 @@
+## .NET build artifacts
+bin/
+obj/
+out/
+publish/
+*.user
+*.suo
+*.cache
+.vs/
+.vscode/*
+!.vscode/settings.json
+!.vscode/tasks.json
+!.vscode/launch.json
+!.vscode/extensions.json
+
+## Test results
+TestResults/
+coverage/
+
+## Local secrets & runtime files
+appsettings.json
+appsettings.*.json
+!appsettings.example.json
+local.settings.json
+parsed_indicators.txt
+sentinel_response.txt
+logs/
+*.log
+
+## OS
+.DS_Store
+Thumbs.db
