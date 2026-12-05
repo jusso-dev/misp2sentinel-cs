@@ -1,6 +1,6 @@
 # MISP2Sentinel Azure Function (.NET 10 Isolated Worker)
 
-This project runs MISP2Sentinel on a timer schedule inside Azure Functions using the **.NET 10 Isolated Worker** model (`FUNCTIONS_WORKER_RUNTIME=dotnet-isolated`). It shares `Misp2Sentinel.Core` with the standalone CLI, so every feature — including STIX 2.1 conversion, multi-tenant uploads, MISP Decay Model confidence/filtering, `to_ids` deletion, and outdated indicator cleanup — is available identically in both hosts.
+This project runs MISP2Sentinel on a timer schedule inside Azure Functions using the **.NET 10 Isolated Worker** model (`FUNCTIONS_WORKER_RUNTIME=dotnet-isolated`). It shares `Misp2Sentinel.Core` with the standalone CLI, so every feature — including STIX 2.1 conversion, multi-tenant uploads, MISP Decay Model confidence/filtering, `to_ids` deletion, and outdated indicator cleanup — is available identically in all hosts.
 
 ## Prerequisites
 
@@ -8,6 +8,18 @@ This project runs MISP2Sentinel on a timer schedule inside Azure Functions using
 - An Azure App registration granted **Microsoft Sentinel Contributor** on each target workspace
 - A MISP instance and read-only MISP API key
 - An Azure Function App configured for **.NET 10 (Isolated Worker)** on Linux or Windows
+
+## Local Development
+
+```bash
+cp src/Misp2Sentinel.AzureFunction/local.settings.example.json src/Misp2Sentinel.AzureFunction/local.settings.json
+# Fill in MISP and Sentinel settings in local.settings.json
+
+cd src/Misp2Sentinel.AzureFunction
+func start
+```
+
+> Note: When deployed with `WEBSITE_RUN_FROM_PACKAGE=1`, `wwwroot` is read-only. Relative debug output files (`parsed_indicators.txt`, `sentinel_response.txt`) are automatically redirected into the writable temp directory (`Path.GetTempPath()`).
 
 ## Environment Variables
 
@@ -54,11 +66,24 @@ Configure these under **Settings > Environment variables** in your Function App 
 
 ## Build & Deploy
 
-```bash
-# Publish for deployment
-dotnet publish src/Misp2Sentinel.AzureFunction/Misp2Sentinel.AzureFunction.csproj -c Release -o ./publish/func
+### Azure Functions Core Tools
 
-# Deploy with Azure Functions Core Tools
-cd publish/func
+```bash
+dotnet publish src/Misp2Sentinel.AzureFunction/Misp2Sentinel.AzureFunction.csproj -c Release -o ./dist/azurefunction
+cd dist/azurefunction
 func azure functionapp publish <your-function-app-name>
 ```
+
+### Azure CLI (Zip Deploy)
+
+```bash
+./scripts/publish.sh
+az functionapp deployment source config-zip \
+  --resource-group <resource-group> \
+  --name <your-function-app-name> \
+  --src ./dist/misp2sentinel-azurefunction.zip
+```
+
+### Azure DevOps Pipelines
+
+Use the root [`azure-pipelines.yml`](../../azure-pipelines.yml) with `deployAzureFunction: true`, `azureSubscription`, and `functionAppName` to build, test, package, and deploy directly via `AzureFunctionApp@2` (`runFromPackage`).
