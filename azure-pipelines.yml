@@ -1,0 +1,184 @@
+# Azure DevOps CI/CD Pipeline for misp2sentinel-cs
+# Builds, tests, packages standalone single-file binaries & Azure Function zip,
+# and optionally deploys the Azure Function to Azure.
+
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+parameters:
+  - name: deployAzureFunction
+    displayName: 'Deploy Azure Function after build'
+    type: boolean
+    default: false
+  - name: azureSubscription
+    displayName: 'Azure Resource Manager service connection'
+    type: string
+    default: ''
+  - name: functionAppName
+    displayName: 'Target Azure Function App name'
+    type: string
+    default: ''
+  - name: functionAppOs
+    displayName: 'Target Azure Function OS'
+    type: string
+    default: 'functionAppLinux'
+    values:
+      - functionAppLinux
+      - functionApp
+
+variables:
+  buildConfiguration: 'Release'
+  dotnetSdkVersion: '10.0.x'
+
+stages:
+  - stage: BuildAndTest
+    displayName: 'Build & Test'
+    jobs:
+      - job: BuildTest
+        displayName: 'Restore, Build, and Run xUnit Tests'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: UseDotNet@2
+            displayName: 'Install .NET 10 SDK'
+            inputs:
+              packageType: 'sdk'
+              version: '$(dotnetSdkVersion)'
+
+          - task: DotNetCoreCLI@2
+            displayName: 'Restore solution'
+            inputs:
+              command: 'restore'
+              projects: 'Misp2Sentinel.slnx'
+
+          - task: DotNetCoreCLI@2
+            displayName: 'Build solution'
+            inputs:
+              command: 'build'
+              projects: 'Misp2Sentinel.slnx'
+              arguments: '--configuration $(buildConfiguration) --no-restore'
+
+          - task: DotNetCoreCLI@2
+            displayName: 'Run unit & integration tests'
+            inputs:
+              command: 'test'
+              projects: 'Misp2Sentinel.slnx'
+              arguments: '--configuration $(buildConfiguration) --no-build --logger trx --results-directory $(Agent.TempDirectory)/TestResults'
+              publishTestResults: false
+
+          - task: PublishTestResults@2
+            displayName: 'Publish xUnit test results'
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: 'VSTest'
+              testResultsFiles: '**/*.trx'
+              searchFolder: '$(Agent.TempDirectory)/TestResults'
+              failTaskOnFailedTests: true
+
+  - stage: Package
+    displayName: 'Package Binaries & Azure Function'
+    dependsOn: BuildAndTest
+    jobs:
+      - job: PublishStandaloneBinaries
+        displayName: 'Publish Standalone Single-File Binaries'
+        pool:
+          vmImage: 'ubuntu-latest'
+        strategy:
+          matrix:
+            linux_x64:
+              rid: 'linux-x64'
+              archiveExt: 'tar.gz'
+            linux_arm64:
+              rid: 'linux-arm64'
+              archiveExt: 'tar.gz'
+            win_x64:
+              rid: 'win-x64'
+              archiveExt: 'zip'
+            osx_arm64:
+              rid: 'osx-arm64'
+              archiveExt: 'tar.gz'
+        steps:
+          - task: UseDotNet@2
+            displayName: 'Install .NET 10 SDK'
+            inputs:
+              packageType: 'sdk'
+              version: '$(dotnetSdkVersion)'
+
+          - script: |
+              dotnet publish src/Misp2Sentinel.Cli/Misp2Sentinel.Cli.csproj \
+                -c $(buildConfiguration) \
+                -r $(rid) \
+                -o $(Build.ArtifactStagingDirectory)/cli-$(rid)
+            displayName: 'Publish standalone binary ($(rid))'
+
+          - script: |
+              $(Build.ArtifactStagingDirectory)/cli-linux-x64/misp2sentinel --version
+              $(Build.ArtifactStagingDirectory)/cli-linux-x64/misp2sentinel --help
+            displayName: 'Smoke test linux-x64 standalone binary'
+            condition: eq(variables['rid'], 'linux-x64')
+
+          - publish: '$(Build.ArtifactStagingDirectory)/cli-$(rid)'
+            artifact: 'misp2sentinel-cli-$(rid)'
+            displayName: 'Publish CLI artifact ($(rid))'
+
+      - job: PublishAzureFunction
+        displayName: 'Publish Azure Function Package'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - task: UseDotNet@2
+            displayName: 'Install .NET 10 SDK'
+            inputs:
+              packageType: 'sdk'
+              version: '$(dotnetSdkVersion)'
+
+          - script: |
+              dotnet publish src/Misp2Sentinel.AzureFunction/Misp2Sentinel.AzureFunction.csproj \
+                -c $(buildConfiguration) \
+                -o $(Build.ArtifactStagingDirectory)/func-staging
+              test -f $(Build.ArtifactStagingDirectory)/func-staging/host.json
+              test -f $(Build.ArtifactStagingDirectory)/func-staging/functions.metadata
+              test -f $(Build.ArtifactStagingDirectory)/func-staging/worker.config.json
+            displayName: 'Publish and verify Azure Function output'
+
+          - task: ArchiveFiles@2
+            displayName: 'Archive Azure Function zip'
+            inputs:
+              rootFolderOrFile: '$(Build.ArtifactStagingDirectory)/func-staging'
+              includeRootFolder: false
+              archiveType: 'zip'
+              archiveFile: '$(Build.ArtifactStagingDirectory)/misp2sentinel-azurefunction.zip'
+              replaceExistingArchive: true
+
+          - publish: '$(Build.ArtifactStagingDirectory)/misp2sentinel-azurefunction.zip'
+            artifact: 'misp2sentinel-azurefunction'
+            displayName: 'Publish Azure Function zip artifact'
+
+  - stage: DeployAzureFunction
+    displayName: 'Deploy Azure Function'
+    dependsOn: Package
+    condition: and(succeeded(), eq('${{ parameters.deployAzureFunction }}', 'true'), ne('${{ parameters.azureSubscription }}', ''), ne('${{ parameters.functionAppName }}', ''))
+    jobs:
+      - job: Deploy
+        displayName: 'Deploy to Azure Function App'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - download: current
+            artifact: 'misp2sentinel-azurefunction'
+
+          - task: AzureFunctionApp@2
+            displayName: 'Deploy zip package to Azure Function App'
+            inputs:
+              connectedServiceNameARM: '${{ parameters.azureSubscription }}'
+              appType: '${{ parameters.functionAppOs }}'
+              appName: '${{ parameters.functionAppName }}'
+              package: '$(Pipeline.Workspace)/misp2sentinel-azurefunction/misp2sentinel-azurefunction.zip'
+              deploymentMethod: 'runFromPackage'

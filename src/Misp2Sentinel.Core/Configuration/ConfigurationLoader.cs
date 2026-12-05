@@ -22,20 +22,32 @@ public static class ConfigurationLoader
         CancellationToken cancellationToken = default)
     {
         var builder = new ConfigurationBuilder();
+        string? resolvedConfigPath = null;
 
         if (!string.IsNullOrWhiteSpace(configFilePath))
         {
-            var fullPath = Path.GetFullPath(configFilePath);
-            if (!File.Exists(fullPath))
+            resolvedConfigPath = Path.GetFullPath(configFilePath);
+            if (!File.Exists(resolvedConfigPath))
             {
-                throw new FileNotFoundException($"Configuration file not found: {fullPath}", fullPath);
+                throw new FileNotFoundException($"Configuration file not found: {resolvedConfigPath}", resolvedConfigPath);
             }
 
-            builder.AddJsonFile(fullPath, optional: false, reloadOnChange: false);
+            builder.AddJsonFile(resolvedConfigPath, optional: false, reloadOnChange: false);
         }
-        else if (File.Exists(Path.GetFullPath("appsettings.json")))
+        else
         {
-            builder.AddJsonFile(Path.GetFullPath("appsettings.json"), optional: true, reloadOnChange: false);
+            var cwdConfig = Path.GetFullPath("appsettings.json");
+            var baseDirConfig = Path.Combine(AppContext.BaseDirectory, "appsettings.json");
+            if (File.Exists(cwdConfig))
+            {
+                resolvedConfigPath = cwdConfig;
+                builder.AddJsonFile(cwdConfig, optional: true, reloadOnChange: false);
+            }
+            else if (File.Exists(baseDirConfig))
+            {
+                resolvedConfigPath = baseDirConfig;
+                builder.AddJsonFile(baseDirConfig, optional: true, reloadOnChange: false);
+            }
         }
 
         if (environmentOverrides is null)
@@ -52,12 +64,9 @@ public static class ConfigurationLoader
         configRoot.Bind(options);
 
         // Preserve explicit EventFilters JSON if defined in JSON config file
-        if (!string.IsNullOrWhiteSpace(configFilePath) || File.Exists(Path.GetFullPath("appsettings.json")))
+        if (resolvedConfigPath is not null)
         {
-            var pathToRead = !string.IsNullOrWhiteSpace(configFilePath)
-                ? Path.GetFullPath(configFilePath)
-                : Path.GetFullPath("appsettings.json");
-            TryBindRawEventFiltersFromFile(pathToRead, options);
+            TryBindRawEventFiltersFromFile(resolvedConfigPath, options);
         }
 
         // Apply upstream-compatible flat environment variables (used by AzureFunction & Docker/CLI)
@@ -235,8 +244,14 @@ public static class ConfigurationLoader
             options.Output.VerboseLog = verboseVal;
         }
 
-        var logFile = FirstNonEmpty(getEnv, "log_file");
+        var logFile = getEnv("log_file");
         if (logFile is not null) options.Output.LogFile = logFile;
+
+        var parsedIndicatorsFile = FirstNonEmpty(getEnv, "parsed_indicators_file");
+        if (parsedIndicatorsFile is not null) options.Output.ParsedIndicatorsFile = parsedIndicatorsFile;
+
+        var sentinelResponseFile = FirstNonEmpty(getEnv, "sentinel_response_file");
+        if (sentinelResponseFile is not null) options.Output.SentinelResponseFile = sentinelResponseFile;
 
         var enableToIds = FirstNonEmpty(getEnv, "enable_verify_toids_change");
         if (enableToIds is not null && TryParseBool(enableToIds, out var enableToIdsVal))

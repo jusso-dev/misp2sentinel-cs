@@ -222,7 +222,7 @@ public sealed class IntegrationOptions
 
 public sealed class OutputOptions
 {
-    public string LogFile { get; set; } = "/tmp/misp2sentinel.log";
+    public string LogFile { get; set; } = Path.Combine(Path.GetTempPath(), "misp2sentinel.log");
     public bool VerboseLog { get; set; } = false;
     public bool WriteParsedIndicators { get; set; } = false;
     public string ParsedIndicatorsFile { get; set; } = MispConstants.ParsedIndicatorsFileName;

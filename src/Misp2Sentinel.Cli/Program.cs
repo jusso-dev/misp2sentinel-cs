@@ -49,14 +49,24 @@ try
         options.Output.VerboseLog = true;
     }
 
+    if (parsed.NoLogFile)
+    {
+        options.Output.LogFile = string.Empty;
+    }
+
     options.Validate();
 }
 catch (Exception ex)
 {
+    if (parsed.AdoLogging || AzureDevOpsLoggerProvider.IsRunningInAzurePipelines())
+    {
+        Console.WriteLine($"##vso[task.logissue type=error]Configuration error: {ex.Message}");
+    }
     Console.Error.WriteLine($"Configuration error: {ex.Message}");
     return 1;
 }
 
+var adoEnabled = parsed.AdoLogging || AzureDevOpsLoggerProvider.IsRunningInAzurePipelines();
 var minLevel = options.Output.VerboseLog ? LogLevel.Debug : LogLevel.Information;
 using var loggerFactory = LoggerFactory.Create(builder =>
 {
@@ -66,6 +76,11 @@ using var loggerFactory = LoggerFactory.Create(builder =>
         console.TimestampFormat = "yyyy-MM-dd HH:mm:ss ";
         console.SingleLine = true;
     });
+
+    if (adoEnabled)
+    {
+        builder.AddProvider(new AzureDevOpsLoggerProvider());
+    }
 
     if (!string.IsNullOrWhiteSpace(options.Output.LogFile))
     {
@@ -88,7 +103,7 @@ try
             }
 
             var runner = new MultiTenantSyncRunner(loggerFactory);
-            await runner.RunAllAsync(
+            var stats = await runner.RunAllAsync(
                 options,
                 new SyncRunOptions
                 {
@@ -97,6 +112,11 @@ try
                     DeleteOutdatedIndicators = parsed.DeleteOutdatedIndicators,
                 },
                 cts.Token);
+
+            if (adoEnabled)
+            {
+                AzureDevOpsLoggerProvider.EmitSyncVariables(stats);
+            }
 
             logger.LogInformation("====== End MISP2Sentinel ======");
             return 0;

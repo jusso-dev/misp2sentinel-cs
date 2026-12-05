@@ -20,6 +20,8 @@ public sealed class CliArguments
     public bool DeleteOutdatedIndicators { get; init; }
     public bool DryRunOverride { get; init; }
     public bool VerboseOverride { get; init; }
+    public bool NoLogFile { get; init; }
+    public bool AdoLogging { get; init; }
     public int MaxIndicators { get; init; } = 10;
     public string? ParseError { get; init; }
 }
@@ -35,6 +37,8 @@ public static class CliCommandParser
         var deleteOutdated = false;
         var dryRun = false;
         var verbose = false;
+        var noLogFile = false;
+        var adoLogging = false;
         var maxIndicators = 10;
 
         var startIndex = 0;
@@ -113,6 +117,12 @@ public static class CliCommandParser
                 case "--verbose":
                     verbose = true;
                     break;
+                case "--no-log-file":
+                    noLogFile = true;
+                    break;
+                case "--ado-logging":
+                    adoLogging = true;
+                    break;
                 case "--max-indicators":
                     if (i + 1 >= args.Length)
                     {
@@ -138,6 +148,8 @@ public static class CliCommandParser
             DeleteOutdatedIndicators = deleteOutdated,
             DryRunOverride = dryRun,
             VerboseOverride = verbose,
+            NoLogFile = noLogFile,
+            AdoLogging = adoLogging,
             MaxIndicators = maxIndicators,
         };
     }
@@ -160,6 +172,8 @@ public static class CliCommandParser
           --delete-outdated-indicators     Delete expired Sentinel indicators whose validUntil is in the past (sync)
           --max-indicators <n>             Maximum indicators to revoke (revoke, default: 10)
           --dry-run                        Process indicators / cleanup without modifying Sentinel
+          --no-log-file                    Disable file logging (stdout only; useful for CI/CD and containers)
+          --ado-logging                    Emit Azure DevOps Pipelines logging commands (auto-enabled on TF_BUILD=True)
           -v, --verbose                    Enable debug-level logging
           --version                        Show version information
           -h, --help                       Show this help message

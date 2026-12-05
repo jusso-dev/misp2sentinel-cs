@@ -1,0 +1,155 @@
+# Scheduled Azure DevOps Pipeline to run MISP2Sentinel indicator sync directly on an ADO agent.
+# Ideal when running on a self-hosted agent with private network access to MISP,
+# or on Microsoft-hosted agents without provisioning a separate Azure Function or VM.
+#
+# Required secret/pipeline variables (store in an Azure DevOps Variable Group linked to Key Vault
+# or as secret pipeline variables):
+#   mispurl          - Full URL of your MISP instance (e.g. https://misp.example.com)
+#   mispkey          - MISP API key (mark as secret)
+#   tenant_id        - Entra Directory (tenant) ID   (or set `tenants` JSON for multi-tenant)
+#   client_id        - Entra App Registration client ID
+#   client_secret    - Entra App Registration client secret (mark as secret)
+#   workspace_id     - Microsoft Sentinel Log Analytics Workspace GUID
+#
+# Optional variables for cleanup / deduplication:
+#   subscription_id, resource_group_name, workspace_name, misp_event_filters, local_mode,
+#   sourcesystem, timeframe_toids_change, misp_decaying_model,
+#   misp_decaying_score_as_confidence, misp_decaying_score_threshold
+
+trigger: none
+
+schedules:
+  - cron: '0 */2 * * *'
+    displayName: 'Every 2 hours MISP to Sentinel sync'
+    branches:
+      include:
+        - main
+    always: true
+
+parameters:
+  - name: agentPool
+    displayName: 'Agent pool (leave empty for Microsoft-hosted ubuntu-latest)'
+    type: string
+    default: ''
+  - name: variableGroup
+    displayName: 'Azure DevOps Variable Group name (optional)'
+    type: string
+    default: ''
+  - name: runConfigCheck
+    displayName: 'Run connectivity check before sync'
+    type: boolean
+    default: true
+  - name: dryRun
+    displayName: 'Dry run (do not upload or delete in Sentinel)'
+    type: boolean
+    default: false
+  - name: verifyRecentToIdsChange
+    displayName: 'Delete indicators whose MISP to_ids was recently disabled'
+    type: boolean
+    default: false
+  - name: deleteOutdatedIndicators
+    displayName: 'Delete expired indicators from Sentinel'
+    type: boolean
+    default: false
+  - name: eventUuid
+    displayName: 'Single MISP event UUID (optional)'
+    type: string
+    default: ''
+  - name: verbose
+    displayName: 'Enable verbose debug logging'
+    type: boolean
+    default: false
+
+variables:
+  - ${{ if ne(parameters.variableGroup, '') }}:
+      - group: ${{ parameters.variableGroup }}
+  - name: dotnetSdkVersion
+    value: '10.0.x'
+
+jobs:
+  - job: Misp2SentinelSync
+    displayName: 'Run MISP2Sentinel Sync'
+    ${{ if ne(parameters.agentPool, '') }}:
+      pool:
+        name: ${{ parameters.agentPool }}
+    ${{ else }}:
+      pool:
+        vmImage: 'ubuntu-latest'
+
+    steps:
+      - task: UseDotNet@2
+        displayName: 'Install .NET 10 SDK'
+        inputs:
+          packageType: 'sdk'
+          version: '$(dotnetSdkVersion)'
+
+      - script: |
+          dotnet build src/Misp2Sentinel.Cli/Misp2Sentinel.Cli.csproj -c Release --nologo
+        displayName: 'Build misp2sentinel CLI'
+
+      - script: |
+          dotnet run --project src/Misp2Sentinel.Cli/Misp2Sentinel.Cli.csproj -c Release --no-build -- \
+            check-config --no-log-file --ado-logging
+        displayName: 'Verify MISP and Microsoft Entra connectivity'
+        condition: and(succeeded(), eq('${{ parameters.runConfigCheck }}', 'true'))
+        env:
+          mispurl: $(mispurl)
+          mispkey: $(mispkey)
+          local_mode: $(local_mode)
+          misp_event_filters: $(misp_event_filters)
+          tenant_id: $(tenant_id)
+          client_id: $(client_id)
+          client_secret: $(client_secret)
+          workspace_id: $(workspace_id)
+          tenants: $(tenants)
+          key_vault_name: $(key_vault_name)
+
+      - script: |
+          set -euo pipefail
+          ARGS=(sync --no-log-file --ado-logging)
+          if [ "${{ parameters.dryRun }}" = "True" ] || [ "${{ parameters.dryRun }}" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          if [ "${{ parameters.verifyRecentToIdsChange }}" = "True" ] || [ "${{ parameters.verifyRecentToIdsChange }}" = "true" ]; then
+            ARGS+=(--verify-recent-toids-change)
+          fi
+          if [ "${{ parameters.deleteOutdatedIndicators }}" = "True" ] || [ "${{ parameters.deleteOutdatedIndicators }}" = "true" ]; then
+            ARGS+=(--delete-outdated-indicators)
+          fi
+          if [ -n "${{ parameters.eventUuid }}" ]; then
+            ARGS+=(--uuid "${{ parameters.eventUuid }}")
+          fi
+          if [ "${{ parameters.verbose }}" = "True" ] || [ "${{ parameters.verbose }}" = "true" ]; then
+            ARGS+=(--verbose)
+          fi
+
+          dotnet run --project src/Misp2Sentinel.Cli/Misp2Sentinel.Cli.csproj -c Release --no-build -- "${ARGS[@]}"
+        name: syncStep
+        displayName: 'Sync MISP indicators to Microsoft Sentinel'
+        env:
+          mispurl: $(mispurl)
+          mispkey: $(mispkey)
+          local_mode: $(local_mode)
+          misp_event_filters: $(misp_event_filters)
+          tenant_id: $(tenant_id)
+          client_id: $(client_id)
+          client_secret: $(client_secret)
+          workspace_id: $(workspace_id)
+          tenants: $(tenants)
+          subscription_id: $(subscription_id)
+          resource_group_name: $(resource_group_name)
+          workspace_name: $(workspace_name)
+          sourcesystem: $(sourcesystem)
+          timeframe_toids_change: $(timeframe_toids_change)
+          misp_decaying_model: $(misp_decaying_model)
+          misp_decaying_score_as_confidence: $(misp_decaying_score_as_confidence)
+          misp_decaying_score_threshold: $(misp_decaying_score_threshold)
+          ms_check_if_exist_in_sentinel: $(ms_check_if_exist_in_sentinel)
+          key_vault_name: $(key_vault_name)
+
+      - script: |
+          echo "Indicators pushed           : $(syncStep.MISP2SENTINEL_INDICATORS_PUSHED)"
+          echo "Indicators skipped (exists) : $(syncStep.MISP2SENTINEL_INDICATORS_SKIPPED)"
+          echo "to_ids deletions            : $(syncStep.MISP2SENTINEL_TOIDS_DELETED)"
+          echo "Outdated deletions          : $(syncStep.MISP2SENTINEL_OUTDATED_DELETED)"
+        displayName: 'Report sync summary'

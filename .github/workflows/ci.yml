@@ -27,3 +27,22 @@ jobs:
 
       - name: Test
         run: dotnet test Misp2Sentinel.slnx --configuration Release --no-build --verbosity normal
+
+      - name: Verify standalone single-file binary (linux-x64)
+        run: |
+          dotnet publish src/Misp2Sentinel.Cli/Misp2Sentinel.Cli.csproj \
+            -c Release \
+            -r linux-x64 \
+            -o ./publish/cli-linux-x64
+          ls -lh ./publish/cli-linux-x64/misp2sentinel
+          ./publish/cli-linux-x64/misp2sentinel --version
+          ./publish/cli-linux-x64/misp2sentinel --help
+
+      - name: Verify Azure Function publish output
+        run: |
+          dotnet publish src/Misp2Sentinel.AzureFunction/Misp2Sentinel.AzureFunction.csproj \
+            -c Release \
+            -o ./publish/func
+          test -f ./publish/func/host.json
+          test -f ./publish/func/functions.metadata
+          test -f ./publish/func/worker.config.json

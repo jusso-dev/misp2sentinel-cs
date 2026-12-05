@@ -42,6 +42,18 @@ public sealed class Misp2SentinelFunction
             options.Integration.DaysToExpireStart = "current_date";
         }
 
+        // In Azure Functions (especially WEBSITE_RUN_FROM_PACKAGE=1), wwwroot is read-only.
+        // Redirect relative debug output paths into the writable temp directory.
+        if (!Path.IsPathRooted(options.Output.ParsedIndicatorsFile))
+        {
+            options.Output.ParsedIndicatorsFile = Path.Combine(Path.GetTempPath(), options.Output.ParsedIndicatorsFile);
+        }
+
+        if (!Path.IsPathRooted(options.Output.SentinelResponseFile))
+        {
+            options.Output.SentinelResponseFile = Path.Combine(Path.GetTempPath(), options.Output.SentinelResponseFile);
+        }
+
         await _syncRunner.RunAllAsync(options, cancellationToken: cancellationToken).ConfigureAwait(false);
 
         _logger.LogInformation("End MISP2Sentinel");

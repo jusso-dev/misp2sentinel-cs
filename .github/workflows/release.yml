@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  package-cli:
+    strategy:
+      matrix:
+        include:
+          - rid: linux-x64
+            os: ubuntu-latest
+            ext: tar.gz
+          - rid: linux-arm64
+            os: ubuntu-latest
+            ext: tar.gz
+          - rid: win-x64
+            os: ubuntu-latest
+            ext: zip
+          - rid: osx-arm64
+            os: ubuntu-latest
+            ext: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Publish standalone binary (${{ matrix.rid }})
+        run: |
+          dotnet publish src/Misp2Sentinel.Cli/Misp2Sentinel.Cli.csproj \
+            -c Release \
+            -r ${{ matrix.rid }} \
+            -o ./out/cli-${{ matrix.rid }}
+
+      - name: Package archive
+        run: |
+          mkdir -p ./dist
+          if [ "${{ matrix.ext }}" = "zip" ]; then
+            (cd ./out/cli-${{ matrix.rid }} && zip -r "../../dist/misp2sentinel-${{ matrix.rid }}.zip" .)
+          else
+            tar -czf "./dist/misp2sentinel-${{ matrix.rid }}.tar.gz" -C "./out/cli-${{ matrix.rid }}" .
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.rid }}
+          path: ./dist/*
+
+  package-function:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Publish Azure Function
+        run: |
+          dotnet publish src/Misp2Sentinel.AzureFunction/Misp2Sentinel.AzureFunction.csproj \
+            -c Release \
+            -o ./out/func
+          mkdir -p ./dist
+          (cd ./out/func && zip -r ../../dist/misp2sentinel-azurefunction.zip .)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: azurefunction
+          path: ./dist/misp2sentinel-azurefunction.zip
+
+  publish-release:
+    needs: [ package-cli, package-function ]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ./artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          cd ./artifacts
+          sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: ./artifacts/*

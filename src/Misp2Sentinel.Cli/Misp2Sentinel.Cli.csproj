@@ -6,6 +6,15 @@
     <RootNamespace>Misp2Sentinel.Cli</RootNamespace>
     <Version>1.0.0</Version>
     <Description>MISP to Microsoft Sentinel STIX 2.1 indicator synchronization CLI.</Description>
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+
+  <!-- When publishing with a RuntimeIdentifier (-r linux-x64, win-x64, osx-arm64), emit a true standalone single-file binary -->
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' != ''">
+    <PublishSingleFile>true</PublishSingleFile>
+    <SelfContained>true</SelfContained>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
   </PropertyGroup>
 
   <ItemGroup>
