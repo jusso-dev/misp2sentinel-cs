@@ -92,4 +92,49 @@ public sealed class ConfigurationLoaderTests
         Assert.Equal("****", ConfigurationLoader.ObfuscateSecret("1234"));
         Assert.Equal("(empty)", ConfigurationLoader.ObfuscateSecret(""));
     }
+
+    [Fact]
+    public async Task LoadAsync_AppliesStixAndTaxiiFlatEnvironmentVariables_WithoutRequiringMisp()
+    {
+        var env = new Dictionary<string, string?>
+        {
+            ["tenant_id"] = "t1",
+            ["client_id"] = "c1",
+            ["client_secret"] = "s1",
+            ["workspace_id"] = "w1",
+            ["stix_input_paths"] = "/logs/a.json,/logs/b.jsonl",
+            ["stix_recursive"] = "true",
+            ["stix_convert_observables"] = "false",
+            ["stix_include_non_indicators"] = "false",
+            ["stix_source_system"] = "CustomSTIX",
+            ["taxii_url"] = "https://taxii.example.com/taxii2/",
+            ["taxii_collection_ids"] = """["col-1","col-2"]""",
+            ["taxii_version"] = "2.1",
+            ["taxii_username"] = "u",
+            ["taxii_password"] = "p",
+            ["taxii_added_after"] = "12h",
+            ["taxii_verify_cert"] = "false",
+            ["taxii_limit"] = "50",
+            ["taxii_source_system"] = "CustomTAXII",
+        };
+
+        var options = await ConfigurationLoader.LoadAsync(environmentOverrides: env);
+        options.Validate();
+        options.ValidateForStix();
+        options.ValidateForTaxii();
+
+        Assert.False(options.HasMispConfigured);
+        Assert.True(options.HasStixConfigured);
+        Assert.True(options.HasTaxiiConfigured);
+        Assert.Equal(["/logs/a.json", "/logs/b.jsonl"], options.Stix.InputPaths);
+        Assert.True(options.Stix.Recursive);
+        Assert.False(options.Stix.ConvertObservablesToIndicators);
+        Assert.False(options.Stix.IncludeNonIndicatorObjects);
+        Assert.Equal("CustomSTIX", options.Stix.SourceSystem);
+        Assert.Equal("https://taxii.example.com/taxii2/", options.Taxii.DiscoveryUrl);
+        Assert.Equal(["col-1", "col-2"], options.Taxii.CollectionIds);
+        Assert.False(options.Taxii.VerifyCert);
+        Assert.Equal(50, options.Taxii.PageLimit);
+        Assert.Equal("CustomTAXII", options.Taxii.SourceSystem);
+    }
 }

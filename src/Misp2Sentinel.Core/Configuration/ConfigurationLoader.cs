@@ -339,6 +339,158 @@ public static class ConfigurationLoader
                     "Error parsing 'tenants'. Make sure it is a valid JSON array of tenant objects.", ex);
             }
         }
+
+        // Optional sovereign cloud / endpoint overrides
+        var authorityHost = FirstNonEmpty(getEnv, "ms_authority_host");
+        if (authorityHost is not null) options.Microsoft.AuthorityHost = authorityHost;
+
+        var uploadApiBaseUrl = FirstNonEmpty(getEnv, "ms_upload_api_base_url");
+        if (uploadApiBaseUrl is not null) options.Microsoft.UploadApiBaseUrl = uploadApiBaseUrl;
+
+        var managementApiBaseUrl = FirstNonEmpty(getEnv, "ms_management_api_base_url");
+        if (managementApiBaseUrl is not null) options.Microsoft.ManagementApiBaseUrl = managementApiBaseUrl;
+
+        // STIX log/file ingestion flat env vars
+        var stixInputsRaw = FirstNonEmpty(getEnv, "stix_input_paths", "stix_inputs", "stix_input");
+        if (stixInputsRaw is not null)
+        {
+            options.Stix.InputPaths = ParseStringList(stixInputsRaw);
+        }
+
+        var stixRecursive = FirstNonEmpty(getEnv, "stix_recursive");
+        if (stixRecursive is not null && TryParseBool(stixRecursive, out var stixRecursiveVal))
+        {
+            options.Stix.Recursive = stixRecursiveVal;
+        }
+
+        var stixConvertObs = FirstNonEmpty(getEnv, "stix_convert_observables");
+        if (stixConvertObs is not null && TryParseBool(stixConvertObs, out var stixConvertObsVal))
+        {
+            options.Stix.ConvertObservablesToIndicators = stixConvertObsVal;
+        }
+
+        var stixIncludeNonInd = FirstNonEmpty(getEnv, "stix_include_non_indicators");
+        if (stixIncludeNonInd is not null && TryParseBool(stixIncludeNonInd, out var stixIncludeNonIndVal))
+        {
+            options.Stix.IncludeNonIndicatorObjects = stixIncludeNonIndVal;
+        }
+
+        var stixSkipExpired = FirstNonEmpty(getEnv, "stix_skip_expired");
+        if (stixSkipExpired is not null && TryParseBool(stixSkipExpired, out var stixSkipExpiredVal))
+        {
+            options.Stix.SkipExpiredIndicators = stixSkipExpiredVal;
+        }
+
+        var stixSkipRevoked = FirstNonEmpty(getEnv, "stix_skip_revoked");
+        if (stixSkipRevoked is not null && TryParseBool(stixSkipRevoked, out var stixSkipRevokedVal))
+        {
+            options.Stix.SkipRevokedIndicators = stixSkipRevokedVal;
+        }
+
+        var stixSourceSystem = FirstNonEmpty(getEnv, "stix_source_system");
+        if (stixSourceSystem is not null) options.Stix.SourceSystem = stixSourceSystem;
+
+        // TAXII server flat env vars
+        var taxiiEnabled = FirstNonEmpty(getEnv, "taxii_enabled");
+        if (taxiiEnabled is not null && TryParseBool(taxiiEnabled, out var taxiiEnabledVal))
+        {
+            options.Taxii.Enabled = taxiiEnabledVal;
+        }
+
+        var taxiiUrl = FirstNonEmpty(getEnv, "taxii_discovery_url", "taxii_url");
+        if (taxiiUrl is not null) options.Taxii.DiscoveryUrl = taxiiUrl;
+
+        var taxiiApiRoot = FirstNonEmpty(getEnv, "taxii_api_root", "taxii_api_root_url");
+        if (taxiiApiRoot is not null) options.Taxii.ApiRootUrl = taxiiApiRoot;
+
+        var taxiiCollectionUrl = FirstNonEmpty(getEnv, "taxii_collection_url");
+        if (taxiiCollectionUrl is not null) options.Taxii.CollectionUrl = taxiiCollectionUrl;
+
+        var taxiiPollUrl = FirstNonEmpty(getEnv, "taxii_poll_url", "taxii_poll_service_url");
+        if (taxiiPollUrl is not null) options.Taxii.PollServiceUrl = taxiiPollUrl;
+
+        var taxiiCollectionName = FirstNonEmpty(getEnv, "taxii_collection_name");
+        if (taxiiCollectionName is not null) options.Taxii.CollectionName = taxiiCollectionName;
+
+        var taxiiCollectionIds = FirstNonEmpty(getEnv, "taxii_collection_ids", "taxii_collections");
+        if (taxiiCollectionIds is not null)
+        {
+            options.Taxii.CollectionIds = ParseStringList(taxiiCollectionIds);
+        }
+
+        var taxiiVersion = FirstNonEmpty(getEnv, "taxii_version", "taxii_protocol_version");
+        if (taxiiVersion is not null) options.Taxii.ProtocolVersion = taxiiVersion;
+
+        var taxiiUsername = FirstNonEmpty(getEnv, "taxii_username");
+        if (taxiiUsername is not null) options.Taxii.Username = taxiiUsername;
+
+        var taxiiPassword = FirstNonEmpty(getEnv, "taxii_password");
+        if (taxiiPassword is not null)
+        {
+            CheckUnresolvedKeyVaultRef("taxii_password", taxiiPassword);
+            options.Taxii.Password = taxiiPassword;
+        }
+
+        var taxiiBearerToken = FirstNonEmpty(getEnv, "taxii_bearer_token", "taxii_token");
+        if (taxiiBearerToken is not null)
+        {
+            CheckUnresolvedKeyVaultRef("taxii_bearer_token", taxiiBearerToken);
+            options.Taxii.BearerToken = taxiiBearerToken;
+        }
+
+        var taxiiApiKey = FirstNonEmpty(getEnv, "taxii_api_key");
+        if (taxiiApiKey is not null)
+        {
+            CheckUnresolvedKeyVaultRef("taxii_api_key", taxiiApiKey);
+            options.Taxii.ApiKey = taxiiApiKey;
+        }
+
+        var taxiiApiKeyHeader = FirstNonEmpty(getEnv, "taxii_api_key_header");
+        if (taxiiApiKeyHeader is not null) options.Taxii.ApiKeyHeader = taxiiApiKeyHeader;
+
+        var taxiiAddedAfter = FirstNonEmpty(getEnv, "taxii_added_after");
+        if (taxiiAddedAfter is not null) options.Taxii.AddedAfter = taxiiAddedAfter;
+
+        var taxiiVerifyCert = FirstNonEmpty(getEnv, "taxii_verify_cert");
+        if (taxiiVerifyCert is not null && TryParseBool(taxiiVerifyCert, out var taxiiVerifyCertVal))
+        {
+            options.Taxii.VerifyCert = taxiiVerifyCertVal;
+        }
+
+        var taxiiLimit = FirstNonEmpty(getEnv, "taxii_limit", "taxii_page_limit");
+        if (taxiiLimit is not null && int.TryParse(taxiiLimit, NumberStyles.Integer, CultureInfo.InvariantCulture, out var taxiiLimitVal))
+        {
+            options.Taxii.PageLimit = taxiiLimitVal;
+        }
+
+        var taxiiSourceSystem = FirstNonEmpty(getEnv, "taxii_source_system");
+        if (taxiiSourceSystem is not null) options.Taxii.SourceSystem = taxiiSourceSystem;
+    }
+
+    private static List<string> ParseStringList(string raw)
+    {
+        var trimmed = raw.Trim();
+        if (trimmed.StartsWith('['))
+        {
+            try
+            {
+                var parsed = JsonSerializer.Deserialize<List<string>>(trimmed, JsonOptions);
+                if (parsed is not null)
+                {
+                    return parsed.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).ToList();
+                }
+            }
+            catch (JsonException)
+            {
+                // Fall back to delimiter split
+            }
+        }
+
+        return trimmed
+            .Split([',', ';'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(s => s.Trim())
+            .Where(s => s.Length > 0)
+            .ToList();
     }
 
     private static void CheckUnresolvedKeyVaultRef(string name, string value)

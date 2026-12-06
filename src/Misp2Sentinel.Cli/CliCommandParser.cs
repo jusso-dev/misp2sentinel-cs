@@ -5,6 +5,8 @@ namespace Misp2Sentinel.Cli;
 public enum CliCommand
 {
     Sync,
+    IngestStix,
+    SyncTaxii,
     CheckConfig,
     Revoke,
     Help,
@@ -23,6 +25,23 @@ public sealed class CliArguments
     public bool NoLogFile { get; init; }
     public bool AdoLogging { get; init; }
     public int MaxIndicators { get; init; } = 10;
+
+    // STIX / TAXII options
+    public List<string> InputPaths { get; init; } = [];
+    public bool Recursive { get; init; }
+    public string? SourceSystemOverride { get; init; }
+    public bool IndicatorsOnly { get; init; }
+    public bool NoConvertObservables { get; init; }
+    public bool IncludeExpired { get; init; }
+    public bool SkipRevoked { get; init; }
+
+    public string? TaxiiUrl { get; init; }
+    public string? TaxiiApiRootUrl { get; init; }
+    public string? TaxiiCollectionUrl { get; init; }
+    public List<string> TaxiiCollections { get; init; } = [];
+    public string? TaxiiVersion { get; init; }
+    public string? TaxiiAddedAfter { get; init; }
+
     public string? ParseError { get; init; }
 }
 
@@ -41,6 +60,21 @@ public static class CliCommandParser
         var adoLogging = false;
         var maxIndicators = 10;
 
+        var inputPaths = new List<string>();
+        var recursive = false;
+        string? sourceSystemOverride = null;
+        var indicatorsOnly = false;
+        var noConvertObservables = false;
+        var includeExpired = false;
+        var skipRevoked = false;
+
+        string? taxiiUrl = null;
+        string? taxiiApiRootUrl = null;
+        string? taxiiCollectionUrl = null;
+        var taxiiCollections = new List<string>();
+        string? taxiiVersion = null;
+        string? taxiiAddedAfter = null;
+
         var startIndex = 0;
         if (args.Length > 0 && !args[0].StartsWith('-'))
         {
@@ -49,6 +83,17 @@ public static class CliCommandParser
             {
                 case "sync":
                     command = CliCommand.Sync;
+                    startIndex = 1;
+                    break;
+                case "ingest-stix":
+                case "stix":
+                case "ingest":
+                    command = CliCommand.IngestStix;
+                    startIndex = 1;
+                    break;
+                case "sync-taxii":
+                case "taxii":
+                    command = CliCommand.SyncTaxii;
                     startIndex = 1;
                     break;
                 case "check-config":
@@ -69,7 +114,7 @@ public static class CliCommandParser
                     return new CliArguments
                     {
                         Command = CliCommand.Help,
-                        ParseError = $"Unknown command '{args[0]}'. Expected one of: sync, check-config, revoke.",
+                        ParseError = $"Unknown command '{args[0]}'. Expected one of: sync, ingest-stix, sync-taxii, check-config, revoke.",
                     };
             }
         }
@@ -134,6 +179,78 @@ public static class CliCommandParser
                         return new CliArguments { ParseError = "Value for '--max-indicators' must be a positive integer." };
                     }
                     break;
+                case "-i":
+                case "--input":
+                    if (i + 1 >= args.Length)
+                    {
+                        return new CliArguments { ParseError = $"Missing value for '{arg}'." };
+                    }
+                    inputPaths.Add(args[++i]);
+                    break;
+                case "--recursive":
+                    recursive = true;
+                    break;
+                case "--source-system":
+                    if (i + 1 >= args.Length)
+                    {
+                        return new CliArguments { ParseError = "Missing value for '--source-system'." };
+                    }
+                    sourceSystemOverride = args[++i];
+                    break;
+                case "--indicators-only":
+                    indicatorsOnly = true;
+                    break;
+                case "--no-convert-observables":
+                    noConvertObservables = true;
+                    break;
+                case "--include-expired":
+                    includeExpired = true;
+                    break;
+                case "--skip-revoked":
+                    skipRevoked = true;
+                    break;
+                case "--taxii-url":
+                    if (i + 1 >= args.Length)
+                    {
+                        return new CliArguments { ParseError = "Missing value for '--taxii-url'." };
+                    }
+                    taxiiUrl = args[++i];
+                    break;
+                case "--taxii-api-root":
+                    if (i + 1 >= args.Length)
+                    {
+                        return new CliArguments { ParseError = "Missing value for '--taxii-api-root'." };
+                    }
+                    taxiiApiRootUrl = args[++i];
+                    break;
+                case "--taxii-collection-url":
+                    if (i + 1 >= args.Length)
+                    {
+                        return new CliArguments { ParseError = "Missing value for '--taxii-collection-url'." };
+                    }
+                    taxiiCollectionUrl = args[++i];
+                    break;
+                case "--collection":
+                    if (i + 1 >= args.Length)
+                    {
+                        return new CliArguments { ParseError = "Missing value for '--collection'." };
+                    }
+                    taxiiCollections.Add(args[++i]);
+                    break;
+                case "--taxii-version":
+                    if (i + 1 >= args.Length)
+                    {
+                        return new CliArguments { ParseError = "Missing value for '--taxii-version'." };
+                    }
+                    taxiiVersion = args[++i];
+                    break;
+                case "--added-after":
+                    if (i + 1 >= args.Length)
+                    {
+                        return new CliArguments { ParseError = "Missing value for '--added-after'." };
+                    }
+                    taxiiAddedAfter = args[++i];
+                    break;
                 default:
                     return new CliArguments { ParseError = $"Unknown option '{arg}'." };
             }
@@ -151,25 +268,53 @@ public static class CliCommandParser
             NoLogFile = noLogFile,
             AdoLogging = adoLogging,
             MaxIndicators = maxIndicators,
+            InputPaths = inputPaths,
+            Recursive = recursive,
+            SourceSystemOverride = sourceSystemOverride,
+            IndicatorsOnly = indicatorsOnly,
+            NoConvertObservables = noConvertObservables,
+            IncludeExpired = includeExpired,
+            SkipRevoked = skipRevoked,
+            TaxiiUrl = taxiiUrl,
+            TaxiiApiRootUrl = taxiiApiRootUrl,
+            TaxiiCollectionUrl = taxiiCollectionUrl,
+            TaxiiCollections = taxiiCollections,
+            TaxiiVersion = taxiiVersion,
+            TaxiiAddedAfter = taxiiAddedAfter,
         };
     }
 
     public static string GetHelpText() => """
-        misp2sentinel — MISP to Microsoft Sentinel STIX 2.1 indicator synchronization (C# / .NET 10)
+        misp2sentinel — MISP, STIX & TAXII to Microsoft Sentinel STIX 2.1 synchronization (C# / .NET 10)
 
         USAGE:
           misp2sentinel [command] [options]
 
         COMMANDS:
-          sync            Fetch MISP events, convert attributes to STIX 2.1, and upload to Sentinel (default)
-          check-config    Verify connectivity and authentication against both MISP and Microsoft Entra
-          revoke          Query the latest MISP indicators in Sentinel and revoke them via the STIX Objects API
+          sync            Synchronize configured sources (MISP, STIX, and/or TAXII) to Sentinel (default)
+          ingest-stix     Ingest STIX 2.1/2.0/1.x or TAXII format logs (files, directories, URLs, stdin) into Sentinel
+          sync-taxii      Poll a TAXII 2.1, 2.0, or 1.x server and upload STIX objects to Sentinel
+          check-config    Verify connectivity and authentication against configured sources and Microsoft Entra
+          revoke          Query the latest indicators in Sentinel and revoke them via the STIX Objects API
 
         OPTIONS:
           -c, --config <path>              Path to JSON configuration file (default: ./appsettings.json if present)
           --uuid <event-uuid>              Process a single MISP event by UUID (sync)
           --verify-recent-toids-change     Find MISP attributes flipped to to_ids=False and delete from Sentinel (sync)
           --delete-outdated-indicators     Delete expired Sentinel indicators whose validUntil is in the past (sync)
+          -i, --input <path|url|->         STIX/TAXII log file, directory, HTTP(S) URL, or '-' for stdin (repeatable)
+          --recursive                      Recursively scan directories provided to --input
+          --source-system <name>           Override the sourceSystem label written to Sentinel
+          --indicators-only                Upload only STIX indicator objects (skip non-indicator SDOs/SROs)
+          --no-convert-observables         Do not synthesize indicators from standalone STIX Cyber Observables
+          --include-expired                Include STIX indicators whose valid_until is in the past
+          --skip-revoked                   Skip STIX indicators with revoked=true
+          --taxii-url <url>                TAXII 2.x discovery URL or TAXII 1.x poll service URL
+          --taxii-api-root <url>           Direct TAXII 2.x API root URL
+          --taxii-collection-url <url>     Direct TAXII 2.x collection objects URL
+          --collection <id|alias|name>     TAXII collection ID, alias, or name to poll (repeatable)
+          --taxii-version <2.1|2.0|1.1>    TAXII protocol version (default: 2.1)
+          --added-after <iso|24h|7d>       Only fetch TAXII objects added after this ISO timestamp or window
           --max-indicators <n>             Maximum indicators to revoke (revoke, default: 10)
           --dry-run                        Process indicators / cleanup without modifying Sentinel
           --no-log-file                    Disable file logging (stdout only; useful for CI/CD and containers)

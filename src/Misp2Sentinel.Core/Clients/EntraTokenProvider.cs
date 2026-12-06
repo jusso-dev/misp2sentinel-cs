@@ -45,7 +45,10 @@ public sealed class EntraTokenProvider : IEntraTokenProvider, IDisposable
     {
         ArgumentNullException.ThrowIfNull(auth);
 
-        var cacheKey = $"{auth.Tenant}|{auth.ClientId}|{auth.Scope}";
+        var authorityHost = string.IsNullOrWhiteSpace(auth.AuthorityHost)
+            ? "https://login.microsoftonline.com"
+            : auth.AuthorityHost.TrimEnd('/');
+        var cacheKey = $"{authorityHost}|{auth.Tenant}|{auth.ClientId}|{auth.Scope}";
         var now = _utcNow();
         if (_cachedToken is not null &&
             string.Equals(_cachedKey, cacheKey, StringComparison.Ordinal) &&
@@ -65,7 +68,7 @@ public sealed class EntraTokenProvider : IEntraTokenProvider, IDisposable
                 return _cachedToken;
             }
 
-            var tokenUrl = $"https://login.microsoftonline.com/{auth.Tenant}/oauth2/v2.0/token";
+            var tokenUrl = $"{authorityHost}/{auth.Tenant}/oauth2/v2.0/token";
             using var content = new FormUrlEncodedContent(new Dictionary<string, string>
             {
                 ["client_id"] = auth.ClientId,
@@ -77,42 +80,62 @@ public sealed class EntraTokenProvider : IEntraTokenProvider, IDisposable
             using var response = await _httpClient.PostAsync(tokenUrl, content, cancellationToken).ConfigureAwait(false);
             var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
 
-            using var doc = JsonDocument.Parse(body);
-            var root = doc.RootElement;
-
-            if (root.TryGetProperty("access_token", out var tokenProp) &&
-                tokenProp.ValueKind == JsonValueKind.String &&
-                !string.IsNullOrWhiteSpace(tokenProp.GetString()))
+            JsonDocument doc;
+            try
             {
-                var token = tokenProp.GetString()!;
-                var lifetimeSeconds = 3500;
-                if (root.TryGetProperty("expires_in", out var expProp) && expProp.TryGetInt32(out var expSec) && expSec > 120)
+                doc = JsonDocument.Parse(body);
+            }
+            catch (JsonException ex)
+            {
+                var snippet = body.Length > 300 ? body[..300] : body;
+                _logger.LogError(
+                    ex,
+                    "Microsoft Entra token endpoint returned non-JSON response (HTTP {StatusCode}): {Body}",
+                    (int)response.StatusCode,
+                    snippet);
+                throw new InvalidOperationException(
+                    $"Microsoft Entra token endpoint returned non-JSON response (HTTP {(int)response.StatusCode}): {snippet}",
+                    ex);
+            }
+
+            using (doc)
+            {
+                var root = doc.RootElement;
+
+                if (root.TryGetProperty("access_token", out var tokenProp) &&
+                    tokenProp.ValueKind == JsonValueKind.String &&
+                    !string.IsNullOrWhiteSpace(tokenProp.GetString()))
                 {
-                    lifetimeSeconds = Math.Min(3500, expSec - 100);
+                    var token = tokenProp.GetString()!;
+                    var lifetimeSeconds = 3500;
+                    if (root.TryGetProperty("expires_in", out var expProp) && expProp.TryGetInt32(out var expSec) && expSec > 120)
+                    {
+                        lifetimeSeconds = Math.Min(3500, expSec - 100);
+                    }
+
+                    _cachedKey = cacheKey;
+                    _cachedToken = token;
+                    _expiresAtUtc = _utcNow().AddSeconds(lifetimeSeconds);
+                    return token;
                 }
 
-                _cachedKey = cacheKey;
-                _cachedToken = token;
-                _expiresAtUtc = _utcNow().AddSeconds(lifetimeSeconds);
-                return token;
-            }
+                if (root.TryGetProperty("error_description", out var errDescProp))
+                {
+                    var errMsg = errDescProp.GetString() ?? "Unknown OAuth error";
+                    _logger.LogError("Failed to obtain Microsoft Entra access token: {Error}", errMsg);
+                    throw new InvalidOperationException($"Failed to obtain Microsoft Entra access token: {errMsg}");
+                }
 
-            if (root.TryGetProperty("error_description", out var errDescProp))
-            {
-                var errMsg = errDescProp.GetString() ?? "Unknown OAuth error";
-                _logger.LogError("Failed to obtain Microsoft Entra access token: {Error}", errMsg);
-                throw new InvalidOperationException($"Failed to obtain Microsoft Entra access token: {errMsg}");
-            }
+                if (root.TryGetProperty("error", out var errProp))
+                {
+                    var errMsg = errProp.GetString() ?? "Unknown OAuth error";
+                    _logger.LogError("Failed to obtain Microsoft Entra access token: {Error}", errMsg);
+                    throw new InvalidOperationException($"Failed to obtain Microsoft Entra access token: {errMsg}");
+                }
 
-            if (root.TryGetProperty("error", out var errProp))
-            {
-                var errMsg = errProp.GetString() ?? "Unknown OAuth error";
-                _logger.LogError("Failed to obtain Microsoft Entra access token: {Error}", errMsg);
-                throw new InvalidOperationException($"Failed to obtain Microsoft Entra access token: {errMsg}");
+                _logger.LogError("No access_token found in Microsoft Entra token response (HTTP {StatusCode})", (int)response.StatusCode);
+                throw new InvalidOperationException($"No access_token found in Microsoft Entra response (HTTP {(int)response.StatusCode}).");
             }
-
-            _logger.LogError("No access_token found in Microsoft Entra token response (HTTP {StatusCode})", (int)response.StatusCode);
-            throw new InvalidOperationException($"No access_token found in Microsoft Entra response (HTTP {(int)response.StatusCode}).");
         }
         finally
         {

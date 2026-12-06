@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
 using Misp2Sentinel.Cli;
 using Misp2Sentinel.Core.Clients;
@@ -50,6 +51,7 @@ public sealed class ServicesAndCliTests
     private sealed class FakeSentinelClient : ISentinelClient
     {
         public List<StixIndicator> Uploaded { get; } = [];
+        public List<JsonObject> UploadedStixObjects { get; } = [];
         public HashSet<string> ExistingPatterns { get; } = new(StringComparer.Ordinal);
         public List<SentinelIndicatorResource> QueryResults { get; } = [];
         public List<string> DeletedNames { get; } = [];
@@ -59,6 +61,19 @@ public sealed class ServicesAndCliTests
         {
             Uploaded.AddRange(indicators);
             return Task.FromResult(indicators.Count);
+        }
+
+        public Task<StixUploadResult> UploadStixObjectsAsync(
+            IReadOnlyList<JsonObject> stixObjects,
+            string? sourceSystemOverride = null,
+            CancellationToken cancellationToken = default)
+        {
+            UploadedStixObjects.AddRange(stixObjects);
+            return Task.FromResult(new StixUploadResult
+            {
+                SucceededCount = stixObjects.Count,
+                BatchesSent = stixObjects.Count > 0 ? 1 : 0,
+            });
         }
 
         public Task<bool> AlreadyInSentinelAsync(string stixPattern, CancellationToken cancellationToken = default)
@@ -254,5 +269,42 @@ public sealed class ServicesAndCliTests
 
         var badUuid = CliCommandParser.Parse(["--uuid", "not-a-guid"]);
         Assert.NotNull(badUuid.ParseError);
+
+        var stixArgs = CliCommandParser.Parse([
+            "ingest-stix",
+            "--input", "a.json",
+            "-i", "b.xml",
+            "--recursive",
+            "--source-system", "ThreatLogs",
+            "--indicators-only",
+            "--no-convert-observables",
+            "--include-expired",
+            "--skip-revoked",
+            "--dry-run",
+        ]);
+        Assert.Null(stixArgs.ParseError);
+        Assert.Equal(CliCommand.IngestStix, stixArgs.Command);
+        Assert.Equal(["a.json", "b.xml"], stixArgs.InputPaths);
+        Assert.True(stixArgs.Recursive);
+        Assert.Equal("ThreatLogs", stixArgs.SourceSystemOverride);
+        Assert.True(stixArgs.IndicatorsOnly);
+        Assert.True(stixArgs.NoConvertObservables);
+        Assert.True(stixArgs.IncludeExpired);
+        Assert.True(stixArgs.SkipRevoked);
+
+        var taxiiArgs = CliCommandParser.Parse([
+            "sync-taxii",
+            "--taxii-url", "https://taxii.example/taxii2/",
+            "--collection", "c1",
+            "--collection", "c2",
+            "--taxii-version", "2.1",
+            "--added-after", "24h",
+        ]);
+        Assert.Null(taxiiArgs.ParseError);
+        Assert.Equal(CliCommand.SyncTaxii, taxiiArgs.Command);
+        Assert.Equal("https://taxii.example/taxii2/", taxiiArgs.TaxiiUrl);
+        Assert.Equal(["c1", "c2"], taxiiArgs.TaxiiCollections);
+        Assert.Equal("2.1", taxiiArgs.TaxiiVersion);
+        Assert.Equal("24h", taxiiArgs.TaxiiAddedAfter);
     }
 }

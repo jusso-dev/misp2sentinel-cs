@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Web;
 using Microsoft.Extensions.Logging;
@@ -17,6 +18,7 @@ public sealed partial class SentinelClient : ISentinelClient, IDisposable
     private const int SafeMarginSeconds = 3;
     private const int MaxUploadRateLimitRetries = 6;
     private const int MaxDeleteRateLimitAttempts = 4;
+    private const int MaxQueryRateLimitAttempts = 4;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -66,19 +68,39 @@ public sealed partial class SentinelClient : ISentinelClient, IDisposable
         IReadOnlyList<StixIndicator> indicators,
         CancellationToken cancellationToken = default)
     {
-        if (indicators.Count == 0)
+        var result = await UploadBatchCoreAsync(indicators, null, cancellationToken).ConfigureAwait(false);
+        return result.SucceededCount;
+    }
+
+    public Task<StixUploadResult> UploadStixObjectsAsync(
+        IReadOnlyList<JsonObject> stixObjects,
+        string? sourceSystemOverride = null,
+        CancellationToken cancellationToken = default)
+    {
+        return UploadBatchCoreAsync(stixObjects, sourceSystemOverride, cancellationToken);
+    }
+
+    private async Task<StixUploadResult> UploadBatchCoreAsync<T>(
+        IReadOnlyList<T> items,
+        string? sourceSystemOverride,
+        CancellationToken cancellationToken)
+    {
+        var uploadResult = new StixUploadResult();
+        if (items.Count == 0)
         {
-            return 0;
+            return uploadResult;
         }
 
         var (uploadUrl, indicatorValueKey) = GetUploadEndpoint();
-        var batchSize = _options.Microsoft.MaxIndicatorsPerRequest;
+        var sourceSystem = !string.IsNullOrWhiteSpace(sourceSystemOverride)
+            ? sourceSystemOverride
+            : _options.Integration.SourceSystem;
+        var batchSize = Math.Clamp(_options.Microsoft.MaxIndicatorsPerRequest, 1, 100);
         var requestsInWindow = 0;
         var windowStart = _utcNow();
-        var totalSent = 0;
         var offset = 0;
 
-        while (offset < indicators.Count)
+        while (offset < items.Count)
         {
             if (requestsInWindow >= _options.Microsoft.MaxRequestsPerMinute)
             {
@@ -94,21 +116,21 @@ public sealed partial class SentinelClient : ISentinelClient, IDisposable
                 windowStart = _utcNow();
             }
 
-            var count = Math.Min(batchSize, indicators.Count - offset);
-            var batch = new List<StixIndicator>(count);
+            var count = Math.Min(batchSize, items.Count - offset);
+            var batch = new List<T>(count);
             for (var i = 0; i < count; i++)
             {
-                batch.Add(indicators[offset + i]);
+                batch.Add(items[offset + i]);
             }
 
             var requestBody = new Dictionary<string, object>
             {
-                ["sourcesystem"] = _options.Integration.SourceSystem,
+                ["sourcesystem"] = sourceSystem,
                 [indicatorValueKey] = batch,
             };
 
             var attempt = 0;
-            var batchSucceeded = false;
+            var batchCompleted = false;
             var abortUpload = false;
 
             while (attempt <= MaxUploadRateLimitRetries)
@@ -126,7 +148,10 @@ public sealed partial class SentinelClient : ISentinelClient, IDisposable
                     attempt++;
                     if (attempt > MaxUploadRateLimitRetries)
                     {
-                        _logger.LogError("Giving up uploading batch after {Attempts} rate-limit retries", MaxUploadRateLimitRetries);
+                        var err = $"Giving up uploading batch after {MaxUploadRateLimitRetries} rate-limit retries";
+                        _logger.LogError("{Error}", err);
+                        uploadResult.Errors.Add(err);
+                        uploadResult.FailedCount += items.Count - offset;
                         abortUpload = true;
                         break;
                     }
@@ -138,51 +163,63 @@ public sealed partial class SentinelClient : ISentinelClient, IDisposable
                     continue;
                 }
 
-                if (response.StatusCode == HttpStatusCode.OK)
+                if (response.IsSuccessStatusCode)
                 {
-                    if (ResponseContainsErrors(responseText, out var parsedRoot))
+                    uploadResult.BatchesSent++;
+                    if (TryParseBatchErrors(responseText, count, out var failedInBatch, out var errorMessages, out var parsedRoot))
                     {
                         if (_options.Output.SentinelWriteResponse && parsedRoot.HasValue)
                         {
                             var formatted = JsonSerializer.Serialize(parsedRoot.Value, PrettyJsonOptions);
-                            await File.AppendAllTextAsync(_options.Output.SentinelResponseFile, formatted + Environment.NewLine, cancellationToken)
-                                .ConfigureAwait(false);
+                            await AppendTextEnsuringDirectoryAsync(
+                                _options.Output.SentinelResponseFile,
+                                formatted + Environment.NewLine,
+                                cancellationToken).ConfigureAwait(false);
                         }
 
+                        var succeededInBatch = Math.Max(0, count - failedInBatch);
+                        uploadResult.SucceededCount += succeededInBatch;
+                        uploadResult.FailedCount += failedInBatch;
+                        uploadResult.Errors.AddRange(errorMessages);
+
                         _logger.LogError(
-                            "Error when submitting indicators - error string received from Sentinel: {Response}",
+                            "Sentinel reported errors for batch ({Succeeded} succeeded, {Failed} failed): {Response}",
+                            succeededInBatch,
+                            failedInBatch,
                             responseText);
-                        abortUpload = true;
+
+                        offset += count;
+                        batchCompleted = true;
                         break;
                     }
 
                     offset += count;
-                    totalSent += count;
-                    var remaining = indicators.Count - offset;
+                    uploadResult.SucceededCount += count;
+                    var remaining = items.Count - offset;
                     _logger.LogInformation(
-                        "Indicators sent - request number: {RequestNumber} / indicators: {BatchCount} / remaining: {Remaining}",
+                        "STIX objects sent - request number: {RequestNumber} / objects: {BatchCount} / remaining: {Remaining}",
                         requestsInWindow,
                         count,
                         remaining);
-                    batchSucceeded = true;
+                    batchCompleted = true;
                     break;
                 }
 
-                _logger.LogError(
-                    "Error when submitting indicators. Non HTTP-200 response ({StatusCode}): {Response}",
-                    (int)response.StatusCode,
-                    responseText);
+                var nonSuccessErr = $"Error when submitting STIX objects. HTTP {(int)response.StatusCode}: {responseText}";
+                _logger.LogError("{Error}", nonSuccessErr);
+                uploadResult.Errors.Add(nonSuccessErr);
+                uploadResult.FailedCount += items.Count - offset;
                 abortUpload = true;
                 break;
             }
 
-            if (abortUpload || !batchSucceeded)
+            if (abortUpload || !batchCompleted)
             {
                 break;
             }
         }
 
-        return totalSent;
+        return uploadResult;
     }
 
     public async Task<bool> AlreadyInSentinelAsync(
@@ -218,7 +255,7 @@ public sealed partial class SentinelClient : ISentinelClient, IDisposable
                 return false;
             }
 
-            return (result.Value is { Count: > 0 }) || (result.Results is { Count: > 0 });
+            return result.GetItems().Count > 0;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
@@ -239,23 +276,40 @@ public sealed partial class SentinelClient : ISentinelClient, IDisposable
         }
 
         var url = GetQueryIndicatorsUrl();
-        var token = await _tokenProvider.GetAccessTokenAsync(_options.Microsoft, cancellationToken).ConfigureAwait(false);
 
-        using var httpRequest = CreateAuthorizedJsonRequest(HttpMethod.Post, url, token, request);
-        using var response = await _httpClient.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
-        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-
-        if (response.StatusCode != HttpStatusCode.OK)
+        for (var attempt = 0; attempt < MaxQueryRateLimitAttempts; attempt++)
         {
-            var snippet = body.Length > 300 ? body[..300] : body;
-            _logger.LogError(
-                "Error querying Sentinel indicators: HTTP {StatusCode} {Body}",
-                (int)response.StatusCode,
-                snippet);
-            return null;
+            var token = await _tokenProvider.GetAccessTokenAsync(_options.Microsoft, cancellationToken).ConfigureAwait(false);
+            using var httpRequest = CreateAuthorizedJsonRequest(HttpMethod.Post, url, token, request);
+            using var response = await _httpClient.SendAsync(httpRequest, cancellationToken).ConfigureAwait(false);
+            var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+
+            if (response.StatusCode == HttpStatusCode.TooManyRequests)
+            {
+                var waitSeconds = ParseRetryAfterSeconds(response, body, attempt + 1);
+                _logger.LogWarning(
+                    "Rate-limited querying Sentinel indicators (attempt {Attempt}), sleeping {Seconds}s",
+                    attempt + 1,
+                    waitSeconds);
+                await _delayAsync(TimeSpan.FromSeconds(waitSeconds), cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            if (!response.IsSuccessStatusCode)
+            {
+                var snippet = body.Length > 300 ? body[..300] : body;
+                _logger.LogError(
+                    "Error querying Sentinel indicators: HTTP {StatusCode} {Body}",
+                    (int)response.StatusCode,
+                    snippet);
+                return null;
+            }
+
+            return JsonSerializer.Deserialize<SentinelQueryIndicatorsResponse>(body, JsonOptions);
         }
 
-        return JsonSerializer.Deserialize<SentinelQueryIndicatorsResponse>(body, JsonOptions);
+        _logger.LogError("Giving up querying Sentinel indicators after repeated 429s");
+        return null;
     }
 
     public async Task<bool> DeleteIndicatorAsync(
@@ -335,7 +389,6 @@ public sealed partial class SentinelClient : ISentinelClient, IDisposable
             return 0;
         }
 
-        var (uploadUrl, indicatorValueKey) = GetUploadEndpoint();
         var nowIso = _utcNow().ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ss.000Z", CultureInfo.InvariantCulture);
 
         var stixObjects = new List<StixIndicator>();
@@ -376,48 +429,8 @@ public sealed partial class SentinelClient : ISentinelClient, IDisposable
             return 0;
         }
 
-        var revokedCount = 0;
-        for (var i = 0; i < stixObjects.Count; i += 100)
-        {
-            var batch = stixObjects.GetRange(i, Math.Min(100, stixObjects.Count - i));
-            var body = new Dictionary<string, object>
-            {
-                ["sourcesystem"] = _options.Integration.SourceSystem,
-                [indicatorValueKey] = batch,
-            };
-
-            try
-            {
-                var token = await _tokenProvider.GetAccessTokenAsync(_options.Microsoft, cancellationToken).ConfigureAwait(false);
-                using var request = CreateAuthorizedJsonRequest(HttpMethod.Post, uploadUrl, token, body);
-                using var response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
-                var respText = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-                var snippet = string.IsNullOrEmpty(respText)
-                    ? "(empty)"
-                    : (respText.Length > 500 ? respText[..500] : respText);
-
-                _logger.LogDebug("Revoke upload response: HTTP {StatusCode} {Body}", (int)response.StatusCode, snippet);
-
-                if (response.StatusCode == HttpStatusCode.OK)
-                {
-                    revokedCount += batch.Count;
-                }
-                else
-                {
-                    _logger.LogError(
-                        "Error revoking indicators (batch {Batch}): HTTP {StatusCode} {Body}",
-                        i / 100,
-                        (int)response.StatusCode,
-                        snippet);
-                }
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _logger.LogError(ex, "Exception revoking indicators (batch {Batch})", i / 100);
-            }
-        }
-
-        return revokedCount;
+        var result = await UploadBatchCoreAsync(stixObjects, null, cancellationToken).ConfigureAwait(false);
+        return result.SucceededCount;
     }
 
     public static string? ExtractSkipToken(SentinelQueryIndicatorsResponse response)
@@ -443,19 +456,28 @@ public sealed partial class SentinelClient : ISentinelClient, IDisposable
 
         if (_options.Microsoft.NewUploadApi)
         {
+            var baseUrl = string.IsNullOrWhiteSpace(_options.Microsoft.UploadApiBaseUrl)
+                ? "https://api.ti.sentinel.azure.com"
+                : _options.Microsoft.UploadApiBaseUrl.TrimEnd('/');
             return (
-                $"https://api.ti.sentinel.azure.com/workspaces/{workspaceId}/threat-intelligence-stix-objects:upload?api-version={apiVersion}",
+                $"{baseUrl}/workspaces/{workspaceId}/threat-intelligence-stix-objects:upload?api-version={apiVersion}",
                 "stixobjects");
         }
 
+        var legacyBaseUrl = string.IsNullOrWhiteSpace(_options.Microsoft.UploadApiBaseUrl)
+            ? "https://sentinelus.azure-api.net"
+            : _options.Microsoft.UploadApiBaseUrl.TrimEnd('/');
         return (
-            $"https://sentinelus.azure-api.net/{workspaceId}/threatintelligence:upload-indicators?api-version={apiVersion}",
+            $"{legacyBaseUrl}/{workspaceId}/threatintelligence:upload-indicators?api-version={apiVersion}",
             "value");
     }
 
     private string GetQueryIndicatorsUrl()
     {
-        return $"https://management.azure.com/subscriptions/{_options.Microsoft.SubscriptionId}" +
+        var baseUrl = string.IsNullOrWhiteSpace(_options.Microsoft.ManagementApiBaseUrl)
+            ? "https://management.azure.com"
+            : _options.Microsoft.ManagementApiBaseUrl.TrimEnd('/');
+        return $"{baseUrl}/subscriptions/{_options.Microsoft.SubscriptionId}" +
                $"/resourceGroups/{_options.Microsoft.ResourceGroupName}" +
                $"/providers/Microsoft.OperationalInsights/workspaces/{_options.Microsoft.WorkspaceName}" +
                $"/providers/Microsoft.SecurityInsights/threatIntelligence/main/queryIndicators" +
@@ -464,7 +486,10 @@ public sealed partial class SentinelClient : ISentinelClient, IDisposable
 
     private string GetDeleteIndicatorUrl(string indicatorName)
     {
-        return $"https://management.azure.com/subscriptions/{_options.Microsoft.SubscriptionId}" +
+        var baseUrl = string.IsNullOrWhiteSpace(_options.Microsoft.ManagementApiBaseUrl)
+            ? "https://management.azure.com"
+            : _options.Microsoft.ManagementApiBaseUrl.TrimEnd('/');
+        return $"{baseUrl}/subscriptions/{_options.Microsoft.SubscriptionId}" +
                $"/resourceGroups/{_options.Microsoft.ResourceGroupName}" +
                $"/providers/Microsoft.OperationalInsights/workspaces/{_options.Microsoft.WorkspaceName}" +
                $"/providers/Microsoft.SecurityInsights/threatIntelligence/main/indicators/{Uri.EscapeDataString(indicatorName)}" +
@@ -483,9 +508,17 @@ public sealed partial class SentinelClient : ISentinelClient, IDisposable
         return request;
     }
 
-    private static bool ResponseContainsErrors(string responseText, out JsonElement? parsedRoot)
+    private static bool TryParseBatchErrors(
+        string responseText,
+        int batchCount,
+        out int failedInBatch,
+        out List<string> errorMessages,
+        out JsonElement? parsedRoot)
     {
+        failedInBatch = 0;
+        errorMessages = [];
         parsedRoot = null;
+
         if (string.IsNullOrWhiteSpace(responseText))
         {
             return false;
@@ -500,15 +533,51 @@ public sealed partial class SentinelClient : ISentinelClient, IDisposable
                 errorsProp.GetArrayLength() > 0)
             {
                 parsedRoot = doc.RootElement.Clone();
+                var failedIndices = new HashSet<int>();
+                var hasWholeBatchError = false;
+
+                foreach (var errElem in errorsProp.EnumerateArray())
+                {
+                    if (errElem.ValueKind == JsonValueKind.Object &&
+                        errElem.TryGetProperty("recordIndex", out var idxProp) &&
+                        idxProp.TryGetInt32(out var recIdx))
+                    {
+                        failedIndices.Add(recIdx);
+                    }
+                    else
+                    {
+                        hasWholeBatchError = true;
+                    }
+
+                    errorMessages.Add(errElem.GetRawText());
+                }
+
+                failedInBatch = hasWholeBatchError
+                    ? batchCount
+                    : Math.Min(batchCount, failedIndices.Count);
                 return true;
             }
         }
         catch (JsonException)
         {
-            // Non-JSON 200 response is treated as success (matching upstream)
+            // Non-JSON 2xx response is treated as success (matching upstream)
         }
 
         return false;
+    }
+
+    private static async Task AppendTextEnsuringDirectoryAsync(
+        string filePath,
+        string content,
+        CancellationToken cancellationToken)
+    {
+        var dir = Path.GetDirectoryName(Path.GetFullPath(filePath));
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        await File.AppendAllTextAsync(filePath, content, cancellationToken).ConfigureAwait(false);
     }
 
     [GeneratedRegex(@"(\d+)\s+second", RegexOptions.IgnoreCase)]

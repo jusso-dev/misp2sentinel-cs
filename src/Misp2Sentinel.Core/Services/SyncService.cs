@@ -141,7 +141,7 @@ public sealed class SyncService
             };
 
             var response = await _sentinelClient.QueryIndicatorsAsync(query, cancellationToken).ConfigureAwait(false);
-            var indicators = response?.Value;
+            var indicators = response?.GetItems();
             if (indicators is null || indicators.Count == 0)
             {
                 break;
@@ -157,7 +157,10 @@ public sealed class SyncService
 
                 foreach (var val in remainingValues.ToList())
                 {
-                    if (pattern.Contains($"'{val}'", StringComparison.Ordinal))
+                    var escapedVal = StixPatternConverter.EscapeStixValue(val);
+                    if (pattern.Contains($"'{val}'", StringComparison.Ordinal) ||
+                        (!string.Equals(escapedVal, val, StringComparison.Ordinal) &&
+                         pattern.Contains($"'{escapedVal}'", StringComparison.Ordinal)))
                     {
                         toDelete[val] = indicator.Name;
                         remainingValues.Remove(val);
@@ -236,7 +239,7 @@ public sealed class SyncService
             };
 
             var response = await _sentinelClient.QueryIndicatorsAsync(query, cancellationToken).ConfigureAwait(false);
-            var indicators = response?.Value;
+            var indicators = response?.GetItems();
             if (indicators is null || indicators.Count == 0)
             {
                 break;
@@ -342,6 +345,12 @@ public sealed class SyncService
 
         if (_options.Output.WriteParsedIndicators)
         {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(_options.Output.ParsedIndicatorsFile));
+            if (!string.IsNullOrEmpty(dir))
+            {
+                Directory.CreateDirectory(dir);
+            }
+
             await File.WriteAllTextAsync(_options.Output.ParsedIndicatorsFile, string.Empty, cancellationToken)
                 .ConfigureAwait(false);
         }

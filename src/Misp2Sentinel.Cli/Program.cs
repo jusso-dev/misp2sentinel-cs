@@ -39,22 +39,78 @@ Misp2SentinelOptions options;
 try
 {
     options = await ConfigurationLoader.LoadAsync(parsed.ConfigPath, cancellationToken: cts.Token);
-    if (parsed.DryRunOverride)
+
+    if (parsed.DryRunOverride) options.Output.DryRun = true;
+    if (parsed.VerboseOverride) options.Output.VerboseLog = true;
+    if (parsed.NoLogFile) options.Output.LogFile = string.Empty;
+
+    if (parsed.InputPaths.Count > 0)
     {
-        options.Output.DryRun = true;
+        options.Stix.InputPaths = [.. parsed.InputPaths];
+    }
+    if (parsed.Recursive) options.Stix.Recursive = true;
+    if (parsed.IndicatorsOnly) options.Stix.IncludeNonIndicatorObjects = false;
+    if (parsed.NoConvertObservables) options.Stix.ConvertObservablesToIndicators = false;
+    if (parsed.IncludeExpired) options.Stix.SkipExpiredIndicators = false;
+    if (parsed.SkipRevoked) options.Stix.SkipRevokedIndicators = true;
+
+    if (!string.IsNullOrWhiteSpace(parsed.TaxiiUrl))
+    {
+        if (!string.IsNullOrWhiteSpace(parsed.TaxiiVersion) && parsed.TaxiiVersion.Trim().StartsWith("1", StringComparison.Ordinal))
+        {
+            options.Taxii.PollServiceUrl = parsed.TaxiiUrl;
+        }
+        else
+        {
+            options.Taxii.DiscoveryUrl = parsed.TaxiiUrl;
+        }
+        options.Taxii.Enabled = true;
+    }
+    if (!string.IsNullOrWhiteSpace(parsed.TaxiiApiRootUrl))
+    {
+        options.Taxii.ApiRootUrl = parsed.TaxiiApiRootUrl;
+        options.Taxii.Enabled = true;
+    }
+    if (!string.IsNullOrWhiteSpace(parsed.TaxiiCollectionUrl))
+    {
+        options.Taxii.CollectionUrl = parsed.TaxiiCollectionUrl;
+        options.Taxii.Enabled = true;
+    }
+    if (parsed.TaxiiCollections.Count > 0)
+    {
+        options.Taxii.CollectionIds = [.. parsed.TaxiiCollections];
+    }
+    if (!string.IsNullOrWhiteSpace(parsed.TaxiiVersion))
+    {
+        options.Taxii.ProtocolVersion = parsed.TaxiiVersion;
+    }
+    if (!string.IsNullOrWhiteSpace(parsed.TaxiiAddedAfter))
+    {
+        options.Taxii.AddedAfter = parsed.TaxiiAddedAfter;
     }
 
-    if (parsed.VerboseOverride)
+    if (!string.IsNullOrWhiteSpace(parsed.SourceSystemOverride))
     {
-        options.Output.VerboseLog = true;
+        options.Integration.SourceSystem = parsed.SourceSystemOverride;
+        options.Stix.SourceSystem = parsed.SourceSystemOverride;
+        options.Taxii.SourceSystem = parsed.SourceSystemOverride;
     }
 
-    if (parsed.NoLogFile)
+    switch (parsed.Command)
     {
-        options.Output.LogFile = string.Empty;
+        case CliCommand.IngestStix:
+            options.ValidateForStix();
+            break;
+        case CliCommand.SyncTaxii:
+            options.ValidateForTaxii();
+            break;
+        case CliCommand.Revoke:
+            options.ValidateSentinelOnly();
+            break;
+        default:
+            options.Validate();
+            break;
     }
-
-    options.Validate();
 }
 catch (Exception ex)
 {
@@ -119,21 +175,64 @@ try
             }
 
             logger.LogInformation("====== End MISP2Sentinel ======");
-            return 0;
+            return stats.Any(s => s.IndicatorsFailed > 0) ? 1 : 0;
+        }
+
+        case CliCommand.IngestStix:
+        {
+            logger.LogInformation("====== Start MISP2Sentinel (STIX Ingestion) ======");
+            var runner = new MultiTenantSyncRunner(loggerFactory);
+            var stats = await runner.RunStixAllAsync(options, cts.Token);
+
+            if (adoEnabled)
+            {
+                AzureDevOpsLoggerProvider.EmitSyncVariables(stats);
+            }
+
+            logger.LogInformation("====== End MISP2Sentinel (STIX Ingestion) ======");
+            return stats.Any(s => s.IndicatorsFailed > 0) ? 1 : 0;
+        }
+
+        case CliCommand.SyncTaxii:
+        {
+            logger.LogInformation("====== Start MISP2Sentinel (TAXII Sync) ======");
+            var runner = new MultiTenantSyncRunner(loggerFactory);
+            var stats = await runner.RunTaxiiAllAsync(options, cts.Token);
+
+            if (adoEnabled)
+            {
+                AzureDevOpsLoggerProvider.EmitSyncVariables(stats);
+            }
+
+            logger.LogInformation("====== End MISP2Sentinel (TAXII Sync) ======");
+            return stats.Any(s => s.IndicatorsFailed > 0) ? 1 : 0;
         }
 
         case CliCommand.CheckConfig:
         {
-            using var mispClient = new MispClient(options.Misp, loggerFactory.CreateLogger<MispClient>());
+            using var mispClient = options.HasMispConfigured
+                ? new MispClient(options.Misp, loggerFactory.CreateLogger<MispClient>())
+                : null;
+            using var taxiiClient = options.HasTaxiiConfigured
+                ? new TaxiiClient(options.Taxii, loggerFactory.CreateLogger<TaxiiClient>())
+                : null;
             using var tokenProvider = new EntraTokenProvider(loggerFactory.CreateLogger<EntraTokenProvider>());
             var checker = new ConfigCheckService(
                 options,
                 mispClient,
                 tokenProvider,
-                loggerFactory.CreateLogger<ConfigCheckService>());
+                loggerFactory.CreateLogger<ConfigCheckService>(),
+                taxiiClient);
 
             var result = await checker.CheckAsync(cts.Token);
-            Console.WriteLine($"MISP  : {(result.MispOk ? "OK" : "FAIL")} - {result.MispMessage}");
+            if (result.MispChecked)
+            {
+                Console.WriteLine($"MISP  : {(result.MispOk ? "OK" : "FAIL")} - {result.MispMessage}");
+            }
+            if (result.TaxiiChecked)
+            {
+                Console.WriteLine($"TAXII : {(result.TaxiiOk ? "OK" : "FAIL")} - {result.TaxiiMessage}");
+            }
             Console.WriteLine($"Azure : {(result.AzureOk ? "OK" : "FAIL")} - {result.AzureMessage}");
             return result.OverallSuccess ? 0 : 1;
         }

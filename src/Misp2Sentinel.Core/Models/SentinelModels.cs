@@ -57,6 +57,21 @@ public sealed class SentinelQueryIndicatorsResponse
 
     [JsonPropertyName("skipToken")]
     public string? SkipToken { get; set; }
+
+    public IReadOnlyList<SentinelIndicatorResource> GetItems()
+    {
+        if (Value is { Count: > 0 })
+        {
+            return Value;
+        }
+
+        if (Results is { Count: > 0 })
+        {
+            return Results;
+        }
+
+        return [];
+    }
 }
 
 public sealed class SentinelIndicatorResource
@@ -92,12 +107,24 @@ public sealed class SentinelIndicatorProperties
     public string? Source { get; set; }
 }
 
+public sealed class StixUploadResult
+{
+    public int SucceededCount { get; set; }
+    public int FailedCount { get; set; }
+    public int BatchesSent { get; set; }
+    public List<string> Errors { get; set; } = [];
+}
+
 public sealed class RunStatistics
 {
     public TimeSpan Duration { get; set; }
     public bool DryRun { get; set; }
+    public string Source { get; set; } = "MISP";
     public int IndicatorsPushed { get; set; }
+    public int IndicatorsFailed { get; set; }
     public int IndicatorsSkippedAlreadyPresent { get; set; }
+    public int IndicatorsSkippedInvalidOrExpired { get; set; }
+    public int NonIndicatorStixObjectsPushed { get; set; }
     public bool VerifiedToIdsChange { get; set; }
     public int ToIdsDeleted { get; set; }
     public int ToIdsNotFound { get; set; }
@@ -108,12 +135,20 @@ public sealed class RunStatistics
 
 public sealed class ConfigCheckResult
 {
+    public bool MispChecked { get; set; } = true;
     public bool MispOk { get; set; }
     public string MispMessage { get; set; } = string.Empty;
     public string? SampleEventInfo { get; set; }
 
+    public bool TaxiiChecked { get; set; }
+    public bool TaxiiOk { get; set; }
+    public string TaxiiMessage { get; set; } = string.Empty;
+
     public bool AzureOk { get; set; }
     public string AzureMessage { get; set; } = string.Empty;
 
-    public bool OverallSuccess => MispOk && AzureOk;
+    public bool OverallSuccess =>
+        (!MispChecked || MispOk) &&
+        (!TaxiiChecked || TaxiiOk) &&
+        AzureOk;
 }

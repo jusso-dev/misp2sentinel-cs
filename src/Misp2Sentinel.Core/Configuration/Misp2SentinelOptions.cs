@@ -10,6 +10,10 @@ public sealed class Misp2SentinelOptions
 
     public MispOptions Misp { get; set; } = new();
 
+    public StixOptions Stix { get; set; } = new();
+
+    public TaxiiOptions Taxii { get; set; } = new();
+
     public IntegrationOptions Integration { get; set; } = new();
 
     public OutputOptions Output { get; set; } = new();
@@ -17,6 +21,14 @@ public sealed class Misp2SentinelOptions
     public KeyVaultOptions KeyVault { get; set; } = new();
 
     public List<TenantTarget> Tenants { get; set; } = [];
+
+    public bool HasMispConfigured =>
+        !string.IsNullOrWhiteSpace(Misp.Domain) &&
+        !string.IsNullOrWhiteSpace(Misp.ApiKey);
+
+    public bool HasStixConfigured => Stix.HasInputSources;
+
+    public bool HasTaxiiConfigured => Taxii.Enabled || Taxii.HasTaxiiEndpoint;
 
     public Misp2SentinelOptions CloneForTenant(TenantTarget target)
     {
@@ -30,6 +42,9 @@ public sealed class Misp2SentinelOptions
                 WorkspaceId = target.WorkspaceId,
                 NewUploadApi = Microsoft.NewUploadApi,
                 Scope = Microsoft.Scope,
+                AuthorityHost = Microsoft.AuthorityHost,
+                UploadApiBaseUrl = Microsoft.UploadApiBaseUrl,
+                ManagementApiBaseUrl = Microsoft.ManagementApiBaseUrl,
                 SubscriptionId = !string.IsNullOrWhiteSpace(target.SubscriptionId)
                     ? target.SubscriptionId
                     : Microsoft.SubscriptionId,
@@ -50,6 +65,8 @@ public sealed class Misp2SentinelOptions
                 PassiveOnly = Microsoft.PassiveOnly,
             },
             Misp = Misp,
+            Stix = Stix,
+            Taxii = Taxii,
             Integration = Integration,
             Output = Output,
             KeyVault = KeyVault,
@@ -58,6 +75,51 @@ public sealed class Misp2SentinelOptions
     }
 
     public void Validate()
+    {
+        if (!HasStixConfigured && !HasTaxiiConfigured)
+        {
+            ValidateMispConfig();
+        }
+        else
+        {
+            // Validate any partially configured MISP block too
+            if (!string.IsNullOrWhiteSpace(Misp.Domain) ^ !string.IsNullOrWhiteSpace(Misp.ApiKey))
+            {
+                ValidateMispConfig();
+            }
+
+            if (HasTaxiiConfigured)
+            {
+                ValidateTaxiiConfig();
+            }
+        }
+
+        ValidateSentinelTargetsAndLimits();
+    }
+
+    public void ValidateForStix()
+    {
+        if (!Stix.HasInputSources)
+        {
+            throw new InvalidOperationException(
+                "Missing STIX input configuration: provide --input <path|url|-> or set Stix:InputPaths (or env 'stix_input_paths').");
+        }
+
+        ValidateSentinelTargetsAndLimits();
+    }
+
+    public void ValidateForTaxii()
+    {
+        ValidateTaxiiConfig();
+        ValidateSentinelTargetsAndLimits();
+    }
+
+    public void ValidateSentinelOnly()
+    {
+        ValidateSentinelTargetsAndLimits();
+    }
+
+    private void ValidateMispConfig()
     {
         if (string.IsNullOrWhiteSpace(Misp.Domain))
         {
@@ -69,6 +131,33 @@ public sealed class Misp2SentinelOptions
             throw new InvalidOperationException("Missing MISP configuration: Misp:ApiKey (or env 'mispkey' / 'misp_key') is required.");
         }
 
+        if (Misp.EventLimitPerPage <= 0)
+        {
+            throw new InvalidOperationException("Misp:EventLimitPerPage must be greater than 0.");
+        }
+    }
+
+    private void ValidateTaxiiConfig()
+    {
+        if (!Taxii.HasTaxiiEndpoint)
+        {
+            throw new InvalidOperationException(
+                "Missing TAXII configuration: set Taxii:DiscoveryUrl, Taxii:ApiRootUrl, Taxii:CollectionUrl, or Taxii:PollServiceUrl (or env 'taxii_url').");
+        }
+
+        if (Taxii.PageLimit <= 0)
+        {
+            throw new InvalidOperationException("Taxii:PageLimit must be greater than 0.");
+        }
+
+        if (Taxii.MaxPages <= 0)
+        {
+            throw new InvalidOperationException("Taxii:MaxPages must be greater than 0.");
+        }
+    }
+
+    private void ValidateSentinelTargetsAndLimits()
+    {
         if (Tenants.Count == 0)
         {
             ValidateMicrosoftAuth(Microsoft);
@@ -97,11 +186,6 @@ public sealed class Misp2SentinelOptions
         if (Microsoft.MaxRequestsPerMinute <= 0)
         {
             throw new InvalidOperationException("Microsoft:MaxRequestsPerMinute must be greater than 0.");
-        }
-
-        if (Misp.EventLimitPerPage <= 0)
-        {
-            throw new InvalidOperationException("Misp:EventLimitPerPage must be greater than 0.");
         }
     }
 
@@ -137,6 +221,11 @@ public sealed class MicrosoftAuthOptions
     public string WorkspaceId { get; set; } = string.Empty;
     public bool NewUploadApi { get; set; } = true;
     public string Scope { get; set; } = "https://management.azure.com/.default";
+
+    // Optional sovereign cloud / proxy / test endpoint overrides
+    public string AuthorityHost { get; set; } = "https://login.microsoftonline.com";
+    public string? UploadApiBaseUrl { get; set; }
+    public string ManagementApiBaseUrl { get; set; } = "https://management.azure.com";
 
     // Required for delete-from-azure / revoke, verify-recent-toids-change, delete-outdated-indicators, and CheckIfExistInSentinel
     public string? SubscriptionId { get; set; }
@@ -190,6 +279,52 @@ public sealed class MispOptions
         """;
         return JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(defaultJson)!;
     }
+}
+
+public sealed class StixOptions
+{
+    public List<string> InputPaths { get; set; } = [];
+    public bool Recursive { get; set; } = false;
+    public List<string> FileExtensions { get; set; } = [".json", ".stix", ".jsonl", ".ndjson", ".log", ".xml", ".taxii"];
+    public bool ConvertObservablesToIndicators { get; set; } = true;
+    public bool IncludeNonIndicatorObjects { get; set; } = true;
+    public bool SkipExpiredIndicators { get; set; } = true;
+    public bool SkipRevokedIndicators { get; set; } = false;
+    public bool ApplyDefaultValidUntilWhenMissing { get; set; } = true;
+    public string? SourceSystem { get; set; }
+    public bool VerifyCert { get; set; } = true;
+
+    public bool HasInputSources => InputPaths.Any(p => !string.IsNullOrWhiteSpace(p));
+}
+
+public sealed class TaxiiOptions
+{
+    public bool Enabled { get; set; } = false;
+    public string DiscoveryUrl { get; set; } = string.Empty;
+    public string? ApiRootUrl { get; set; }
+    public string? CollectionUrl { get; set; }
+    public List<string> CollectionIds { get; set; } = [];
+    public string ProtocolVersion { get; set; } = "2.1";
+    public string? Username { get; set; }
+    public string? Password { get; set; }
+    public string? BearerToken { get; set; }
+    public string? ApiKey { get; set; }
+    public string ApiKeyHeader { get; set; } = "X-API-Key";
+    public Dictionary<string, string> CustomHeaders { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+    public bool VerifyCert { get; set; } = true;
+    public string? AddedAfter { get; set; }
+    public int PageLimit { get; set; } = 100;
+    public int MaxPages { get; set; } = 1000;
+    public List<string> MatchTypes { get; set; } = [];
+    public string? PollServiceUrl { get; set; }
+    public string? CollectionName { get; set; }
+    public string? SourceSystem { get; set; }
+
+    public bool HasTaxiiEndpoint =>
+        !string.IsNullOrWhiteSpace(DiscoveryUrl) ||
+        !string.IsNullOrWhiteSpace(ApiRootUrl) ||
+        !string.IsNullOrWhiteSpace(CollectionUrl) ||
+        !string.IsNullOrWhiteSpace(PollServiceUrl);
 }
 
 public sealed class IntegrationOptions

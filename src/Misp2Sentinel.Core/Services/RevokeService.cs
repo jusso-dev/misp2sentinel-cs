@@ -54,7 +54,7 @@ public sealed class RevokeService
         };
 
         var response = await _sentinelClient.QueryIndicatorsAsync(query, cancellationToken).ConfigureAwait(false);
-        var indicators = response?.Value ?? [];
+        var indicators = response?.GetItems() ?? [];
         _logger.LogInformation("Got {Count} results from Sentinel", indicators.Count);
 
         if (indicators.Count == 0)

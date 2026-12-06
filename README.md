@@ -51,8 +51,10 @@ Unlike the original Python repository where the standalone script and Azure Func
 - **Full STIX 2.1 Upload API support** (`api.ti.sentinel.azure.com` with `stixobjects`, plus legacy `sentinelus.azure-api.net` toggle)
 - **Native MISP REST client** (`/events/restSearch`, `/attributes/restSearch`) with flexible deserialization for MISP's dynamic field types and optional TLS verification bypass
 - **All CLI & utility workflows unified**:
-  - `sync` (`script.py`) with `--uuid`, `--verify-recent-toids-change`, `--delete-outdated-indicators`, `--dry-run`, `--no-log-file`, `--ado-logging`, and `--verbose`
-  - `check-config` (`check-config.py`) to test MISP + Microsoft Entra connectivity
+  - `sync` (`script.py`) with `--uuid`, `--verify-recent-toids-change`, `--delete-outdated-indicators`, `--dry-run`, `--no-log-file`, `--ado-logging`, and `--verbose` (also runs configured STIX/TAXII sources)
+  - `ingest-stix` to ingest STIX 2.1/2.0 bundles, TAXII 2.x envelopes, NDJSON/JSONL logs, STIX/TAXII 1.x XML, directories, HTTP(S) feeds, or `stdin` (`-`) directly into Sentinel
+  - `sync-taxii` to poll TAXII 2.1, 2.0, or 1.x servers (discovery, collections, cursor/`Content-Range`/`Poll_Fulfillment` pagination, Basic/Bearer/API-key auth) and upload to Sentinel
+  - `check-config` (`check-config.py`) to test MISP, TAXII, and Microsoft Entra connectivity
   - `revoke` (`delete-from-azure.py`) to revoke the latest indicators via STIX `revoked: true`
 - **MISP Decay Model integration** across all hosts (CLI, Azure Function, and Azure DevOps) with confidence priority `decay score > misp-confidence tag > default_confidence` and optional score threshold filtering
 - **Indicator lifecycle cleanup**: delete indicators flipped to `to_ids=False` in MISP and delete expired indicators (`validUntil <= now`) with `429` backoff and `404` idempotency
@@ -126,6 +128,13 @@ Copy [`appsettings.example.json`](appsettings.example.json) to `appsettings.json
 # Process a single MISP event UUID (same flag syntax as script.py)
 ./misp2sentinel --uuid 11111111-1111-4111-8111-111111111111
 
+# Ingest STIX 2.1/2.0/1.x or TAXII format log files, directories, URLs, or stdin into Sentinel
+./misp2sentinel ingest-stix --input ./threat-logs/ --recursive --source-system ExternalSTIX
+cat taxii-envelope.jsonl | ./misp2sentinel ingest-stix --input - --source-system TaxiiLogs
+
+# Poll a TAXII 2.1 / 2.0 / 1.1 server and push STIX objects to Sentinel
+./misp2sentinel sync-taxii --taxii-url https://taxii.example.com/taxii2/ --added-after 24h --source-system TaxiiFeed
+
 # Revoke the latest 10 MISP indicators in Sentinel
 ./misp2sentinel revoke --max-indicators 10
 ```
@@ -148,15 +157,30 @@ C:\Tools\misp2sentinel\misp2sentinel.exe sync --config C:\Tools\misp2sentinel\ap
 misp2sentinel [command] [options]
 
 COMMANDS:
-  sync            Fetch MISP events, convert attributes to STIX 2.1, and upload to Sentinel (default)
-  check-config    Verify connectivity and authentication against both MISP and Microsoft Entra
-  revoke          Query the latest MISP indicators in Sentinel and revoke them via the STIX Objects API
+  sync            Synchronize configured sources (MISP, STIX, and/or TAXII) to Sentinel (default)
+  ingest-stix     Ingest STIX 2.1/2.0/1.x or TAXII format logs (files, directories, URLs, stdin) into Sentinel
+  sync-taxii      Poll a TAXII 2.1, 2.0, or 1.x server and upload STIX objects to Sentinel
+  check-config    Verify connectivity and authentication against configured sources and Microsoft Entra
+  revoke          Query the latest indicators in Sentinel and revoke them via the STIX Objects API
 
 OPTIONS:
   -c, --config <path>              Path to JSON configuration file (default: ./appsettings.json if present)
   --uuid <event-uuid>              Process a single MISP event by UUID (sync)
   --verify-recent-toids-change     Find MISP attributes flipped to to_ids=False and delete from Sentinel (sync)
   --delete-outdated-indicators     Delete expired Sentinel indicators whose validUntil is in the past (sync)
+  -i, --input <path|url|->         STIX/TAXII log file, directory, HTTP(S) URL, or '-' for stdin (repeatable)
+  --recursive                      Recursively scan directories provided to --input
+  --source-system <name>           Override the sourceSystem label written to Sentinel
+  --indicators-only                Upload only STIX indicator objects (skip non-indicator SDOs/SROs)
+  --no-convert-observables         Do not synthesize indicators from standalone STIX Cyber Observables
+  --include-expired                Include STIX indicators whose valid_until is in the past
+  --skip-revoked                   Skip STIX indicators with revoked=true
+  --taxii-url <url>                TAXII 2.x discovery URL or TAXII 1.x poll service URL
+  --taxii-api-root <url>           Direct TAXII 2.x API root URL
+  --taxii-collection-url <url>     Direct TAXII 2.x collection objects URL
+  --collection <id|alias|name>     TAXII collection ID, alias, or name to poll (repeatable)
+  --taxii-version <2.1|2.0|1.1>    TAXII protocol version (default: 2.1)
+  --added-after <iso|24h|7d>       Only fetch TAXII objects added after this ISO timestamp or window
   --max-indicators <n>             Maximum indicators to revoke (revoke, default: 10)
   --dry-run                        Process indicators / cleanup without modifying Sentinel
   --no-log-file                    Disable file logging (stdout only; useful for CI/CD and containers)
